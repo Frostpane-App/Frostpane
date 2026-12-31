@@ -1,24 +1,24 @@
 # Frostpane
 
-Obchod s widgety, docky a lištami pro Windows. Jádro je v C++, pluginy se píšou v Lue.
+A store for widgets, docks, and bars for Windows. The core is written in C++, and plugins are written in Lua.
 
-## Soubory po instalaci
+## Files after installation
 
-| Soubor | Co obsahuje |
+| File | What it contains |
 | --- | --- |
-| `Frostpane.exe` | jen spouští program |
-| `Frostpane.dll` | okno obchodu a widgety |
-| `Frostpane.Core.dll` | formát pluginů, instalace, spouštění Luy |
-| `Uninstall.exe` | odinstaluje program |
+| `Frostpane.exe` | only launches the program |
+| `Frostpane.dll` | the store window and widgets |
+| `Frostpane.Core.dll` | the plugin format, installation, and running Lua |
+| `Uninstall.exe` | uninstalls the program |
 | `lua55.dll` | Lua 5.5 |
-| `plugins\` | katalog pluginů |
-| `themes\` | motivy vzhledu |
+| `plugins\` | the plugin catalog |
+| `themes\` | appearance themes |
 
-Nainstalované pluginy, vlastní motivy a nastavení jsou v `%LOCALAPPDATA%\Frostpane`.
+Installed plugins, custom themes, and settings are in `%LOCALAPPDATA%\Frostpane`.
 
-## Překlad
+## Building
 
-Potřebuješ MSYS2 s balíčky MinGW-w64 GCC, CMake a Ninja (složka `mingw64\bin` musí být v PATH).
+You need MSYS2 with the MinGW-w64 GCC, CMake, and Ninja packages (the `mingw64\bin` folder must be in PATH).
 
 ```
 cmake --preset release
@@ -26,31 +26,31 @@ cmake --build build
 ctest --preset release
 ```
 
-## Instalace
+## Installation
 
 ```
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-Program se nainstaluje do `Program Files\Frostpane`. Jinou složku zvolíš přes `-Dir`. Odinstaluješ ho v Nastavení Windows (Aplikace, Nainstalované aplikace) nebo přes `Uninstall.exe` ve složce programu.
+The program installs to `Program Files\Frostpane`. Choose a different folder with `-Dir`. Uninstall it in Windows Settings (Apps, Installed apps) or with `Uninstall.exe` in the program folder.
 
-Zdrojový kód: `src/App` a `src/Core`, hlavičky v `include`, ukázkové pluginy v `example`, motivy v `assets/themes`.
+Source code: `src/App` and `src/Core`, headers in `include`, example plugins in `example`, themes in `assets/themes`.
 
-## Nástroje
+## Tools
 
-Potřebují Python 3.10 nebo novější, nic dalšího se neinstaluje.
+They require Python 3.10 or newer; nothing else needs to be installed.
 
-| Příkaz | Co dělá |
+| Command | What it does |
 | --- | --- |
-| `python tools/new_plugin.py muj-plugin` | založí plugin |
-| `python tools/new_theme.py ruzovy "#FF4D8D"` | udělá motiv z jedné barvy |
-| `python tools/check.py` | překlad, testy a formátování najednou |
-| `python benchmark/bench.py` | změří spuštění, procesor a paměť |
+| `python tools/new_plugin.py my-plugin` | creates a plugin |
+| `python tools/new_theme.py pink "#FF4D8D"` | makes a theme from a single color |
+| `python tools/check.py` | building, tests, and formatting all at once |
+| `python benchmark/bench.py` | measures startup, CPU, and memory |
 
-## Návody
+## Guides
 
-Ukazovat Frostpane na Discordu: [discord/README.md](discord/README.md)
+Showing Frostpane on Discord: [discord/README.md](discord/README.md)
 
-Jak napsat vlastní plugin: [docs/plugin.md](docs/plugin.md)
+How to write your own plugin: [docs/plugin.md](docs/plugin.md)
 
-Jak udělat vlastní motiv: [docs/theme.md](docs/theme.md)
+How to make your own theme: [docs/theme.md](docs/theme.md)
