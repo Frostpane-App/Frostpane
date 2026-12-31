@@ -1,0 +1,19 @@
+{
+  "name": "Forest",
+  "author": "Frostpane",
+  "base": "dark",
+  "backdrop": "acrylic",
+  "radius": 16,
+  "colors": {
+    "accent": "#8FD694",
+    "text": "#EEF5EC",
+    "muted": "#DCEBD9A6",
+    "background": "#16211B",
+    "sidebar": "#16302266",
+    "panel": "#0F1A14C8",
+    "widget": "#12241BE0",
+    "widget2": "#1B3527E0",
+    "widgetBorder": "#8FD69433",
+    "track": "#8FD69426"
+  }
+}
