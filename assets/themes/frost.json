@@ -1,0 +1,8 @@
+{
+  "name": "Frost",
+  "author": "Frostpane",
+  "base": "dark",
+  "backdrop": "acrylic",
+  "radius": 12,
+  "colors": { "accent": "system" }
+}
