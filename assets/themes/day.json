@@ -1,0 +1,8 @@
+{
+  "name": "Day",
+  "author": "Frostpane",
+  "base": "light",
+  "backdrop": "acrylic",
+  "radius": 12,
+  "colors": { "accent": "system" }
+}
