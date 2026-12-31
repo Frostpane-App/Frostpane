@@ -1,0 +1,19 @@
+{
+  "name": "Sunset",
+  "author": "Frostpane",
+  "base": "dark",
+  "backdrop": "acrylic",
+  "radius": 18,
+  "colors": {
+    "accent": "#FFA36C",
+    "text": "#FFF3EC",
+    "muted": "#FFE3D3A6",
+    "background": "#2A1826",
+    "sidebar": "#45203C73",
+    "panel": "#21121FC8",
+    "widget": "#34182CE0",
+    "widget2": "#56273AE0",
+    "widgetBorder": "#FFA36C38",
+    "track": "#FFA36C2B"
+  }
+}
