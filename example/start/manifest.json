@@ -1,0 +1,11 @@
+{
+  "id": "start",
+  "name": "Start",
+  "version": "1.0.0",
+  "author": "Frostpane",
+  "description": "A Start menu with search in the style of the dock.",
+  "icon": "E721",
+  "color": "#7A5CFF",
+  "interval": 250,
+  "permissions": ["apps", "power"]
+}
