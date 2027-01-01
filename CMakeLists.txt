@@ -14,14 +14,14 @@ add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-
 set(LUA_DLL ${CMAKE_SOURCE_DIR}/lib/lua/lua55.dll)
 
 # Frostpane.Core.dll: plugin format, installation, Lua
-add_library(core SHARED src/Core/text.cpp src/Core/format.cpp src/Core/script.cpp src/Core/manager.cpp src/Core/theme.cpp src/Core/apps.cpp discord/rpc.cpp)
+add_library(core SHARED src/Core/text.cpp src/Core/format.cpp src/Core/script.cpp src/Core/manager.cpp src/Core/theme.cpp src/Core/apps.cpp src/Core/files.cpp src/Core/status.cpp src/Core/settings.cpp src/Core/lists.cpp src/Core/online.cpp discord/rpc.cpp)
 target_include_directories(core PUBLIC include)
-target_link_libraries(core PRIVATE ${LUA_DLL} shell32 ole32 uuid dwmapi)
+target_link_libraries(core PRIVATE ${LUA_DLL} shell32 shlwapi runtimeobject bcrypt ole32 oleaut32 uuid dwmapi advapi32 gdi32 powrprof winspool wlanapi wscapi bluetoothapis dxva2 iphlpapi ws2_32 version)
 set_target_properties(core PROPERTIES PREFIX "" OUTPUT_NAME Frostpane.Core)
 
 # Frostpane.dll: store window and widgets
-add_library(app SHARED src/App/store.cpp src/App/widget.cpp src/App/images.cpp src/App/glass.cpp src/App/taskbar.cpp)
-target_link_libraries(app PRIVATE core gdiplus dwmapi shell32 ole32 uuid advapi32 powrprof)
+add_library(app SHARED src/App/store.cpp src/App/wallpaper.cpp src/App/widget.cpp src/App/images.cpp src/App/glass.cpp src/App/taskbar.cpp src/App/fileops.cpp src/App/github.cpp)
+target_link_libraries(app PRIVATE core gdiplus dwmapi shell32 ole32 uuid advapi32 powrprof winhttp shlwapi)
 set_target_properties(app PROPERTIES PREFIX "" OUTPUT_NAME Frostpane)
 
 # The application id from discord.com/developers; without it the switch for Discord is grey
