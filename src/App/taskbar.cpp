@@ -3,14 +3,21 @@
 #include <string>
 
 namespace {
-constexpr const wchar_t* kMark = L"FrostpaneHidden";  // stays on the taskbar's window as long as that window exists
+// Stays on the taskbar's window as long as that window exists; holds the id of the process that hid it.
+constexpr const wchar_t* kMark = L"FrostpaneHidden";
 
 HWND taskbar() { return FindWindowW(L"Shell_TrayWnd", nullptr); }
-void hide() {
-    if (HWND h = taskbar()) {
-        SetPropW(h, kMark, (HANDLE)1);
-        ShowWindow(h, SW_HIDE);
-    }
+DWORD owner(HWND h) { return (DWORD)(ULONG_PTR)GetPropW(h, kMark); }
+bool running(DWORD pid) {
+    HANDLE p = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+    if (!p) return false;
+    const bool yes = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+    CloseHandle(p);
+    return yes;
+}
+void hide(HWND h) {
+    if (!running(owner(h))) SetPropW(h, kMark, (HANDLE)(ULONG_PTR)GetCurrentProcessId());
+    ShowWindow(h, SW_HIDE);
 }
 /// Windows shows it again on its own, for example with the Start menu.
 void CALLBACK shown(HWINEVENTHOOK, DWORD, HWND h, LONG object, LONG, DWORD, DWORD) {
@@ -33,16 +40,28 @@ void startGuard() {
 }  // namespace
 
 void restoreTaskbar() {
-    if (HWND h = taskbar(); h && RemovePropW(h, kMark)) ShowWindow(h, SW_SHOWNA);
+    HWND h = taskbar();
+    if (!h) return;
+    // Another copy of Frostpane may still need it hidden (tests and the benchmark run next to the user's copy).
+    if (const DWORD pid = owner(h); pid != GetCurrentProcessId() && running(pid)) return;
+    if (RemovePropW(h, kMark)) ShowWindow(h, SW_SHOWNA);
 }
 HiddenTaskbar::HiddenTaskbar() {
     startGuard();
-    DWORD pid = 0;
-    const DWORD thread = GetWindowThreadProcessId(taskbar(), &pid);
-    hide();
-    if (thread)
+    keep();
+}
+void HiddenTaskbar::keep() {
+    HWND h = taskbar();
+    if (!h) return;
+    if (h != window_) {  // the first time and after a restart of Explorer
+        if (hook_) UnhookWinEvent(hook_);
+        DWORD pid = 0;
+        const DWORD thread = GetWindowThreadProcessId(h, &pid);
         hook_ =
             SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, shown, pid, thread, WINEVENT_OUTOFCONTEXT);
+        window_ = h;
+    }
+    if (IsWindowVisible(h) || !owner(h)) hide(h);
 }
 HiddenTaskbar::~HiddenTaskbar() {
     if (hook_) UnhookWinEvent(hook_);
