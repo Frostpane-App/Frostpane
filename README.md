@@ -1,6 +1,6 @@
 # Frostpane
 
-A store for widgets, docks, and bars for Windows. The core is written in C++, and plugins are written in Lua.
+A store for widgets, docks, and bars for Windows. It comes with a dock, a Start menu, a top bar, a file manager, Windows settings, and a notification panel. The core is written in C++, and plugins are written in Lua.
 
 ## Files after installation
 
@@ -13,6 +13,7 @@ A store for widgets, docks, and bars for Windows. The core is written in C++, an
 | `lua55.dll` | Lua 5.5 |
 | `plugins\` | the plugin catalog |
 | `themes\` | appearance themes |
+| `lang\` | translations; the texts in the code are in English |
 
 Installed plugins, custom themes, and settings are in `%LOCALAPPDATA%\Frostpane`.
 
@@ -44,7 +45,7 @@ They require Python 3.10 or newer; nothing else needs to be installed.
 | --- | --- |
 | `python tools/new_plugin.py my-plugin` | creates a plugin |
 | `python tools/new_theme.py pink "#FF4D8D"` | makes a theme from a single color |
-| `python tools/check.py` | building, tests, and formatting all at once |
+| `python tools/check.py` | building, tests, translations, and formatting all at once |
 | `python benchmark/bench.py` | measures startup, CPU, and memory |
 
 ## Guides
@@ -54,3 +55,5 @@ Showing Frostpane on Discord: [discord/README.md](discord/README.md)
 How to write your own plugin: [docs/plugin.md](docs/plugin.md)
 
 How to make your own theme: [docs/theme.md](docs/theme.md)
+
+Plugins from other people and how to add yours: [docs/store.md](docs/store.md)
