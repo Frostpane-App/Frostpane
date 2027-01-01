@@ -1,5 +1,8 @@
 #include <App/app.hpp>
+#include <App/github.hpp>
 #include <Core/core.hpp>
+#include <Core/online.hpp>
+#include <App/wallpaper.hpp>
 #include <App/widget.hpp>
 #include <Discord/rpc.hpp>
 #include <windowsx.h>
@@ -10,7 +13,9 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 namespace {
 using Gdiplus::ARGB;
@@ -48,6 +53,7 @@ private:
     void show() {
         ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(hwnd_);
+        lookOnline();
     }
     void tray(bool add);
     void start(const std::string& id);
@@ -58,6 +64,22 @@ private:
         tab_ = file_ = scroll_ = 0;
         look_ = false;
         message_.clear();
+        prepare(id);
+    }
+    // the store of other people, see docs/store.md
+    template <class Work, class Done>
+    void aside(Work work, Done done);
+    void lookOnline(bool now = false);
+    void prepare(const std::string& id);
+    void takeTheme(const std::string& id);
+    fp::fs::path onlineDir(const std::string& id) const { return data_ / "online" / fp::wide(id); }
+    bool fromOthers(const std::string& id) const { return !mgr_.catalog.count(id) && online_.plugins.count(id); }
+    /// A newer version than the installed one, or null.
+    const fp::Manifest* newer(const std::string& id) const;
+    const fp::Manifest* manifest(const std::string& id) const {
+        if (auto it = mgr_.plugins.find(id); it != mgr_.plugins.end()) return &it->second;
+        auto it = online_.plugins.find(id);
+        return it == online_.plugins.end() ? nullptr : &it->second.manifest;
     }
     std::vector<std::string> order() const;  // as shown in the list: installed first
     // painting: positions are in window pixels, sizes go through s()
@@ -77,6 +99,9 @@ private:
     int detail(int x, int y, int w);
     int look(int x, int y, int w);
     void applyTheme();
+    /// The theme as it looks now: with the accent of Windows, or in the colors of the wallpaper.
+    fp::Theme dressed(fp::Theme) const;
+    void matchWallpaper(bool on);
     void showOnDiscord(bool on);
     void tellDiscord();
     void openPath(const fp::fs::path&);
@@ -98,7 +123,19 @@ private:
     fp::Manager mgr_;
     fp::Themes themes_;
     fp::fs::path data_;
+    fp::OnlineIndex online_;
+    enum { kNever, kLoading, kLoaded, kFailed } onlineState_ = kNever;
+    std::string onlineError_, waiting_;  // waiting_: the plugin that is being downloaded
+    std::set<std::string> ready_;        // downloaded and checked
+    ULONGLONG onlineTime_ = 0;
+    struct Later {  // work for the thread of this window
+        std::mutex mutex;
+        std::vector<std::function<void()>> jobs;
+    };
+    std::shared_ptr<Later> later_ = std::make_shared<Later>();
     std::unique_ptr<fp::Discord> discord_;  // only when the user turned it on
+    Wallpaper wallpaper_;
+    bool match_ = false;  // colors from the wallpaper
     const long long started_ = time(nullptr);
     std::map<std::string, std::unique_ptr<Widget>> widgets_;  // after mgr_: widgets refer to its states
     UINT taskbarCreated_ = 0;
@@ -178,38 +215,150 @@ std::vector<std::string> Store::order() const {
     for (bool installed : {true, false})
         for (auto& [id, m] : mgr_.plugins)
             if (mgr_.installed(id) == installed) out.push_back(id);
+    for (auto& [id, p] : online_.plugins)
+        if (!mgr_.plugins.count(id)) out.push_back(id);
     return out;
+}
+
+/// Runs `work` on another thread and then `done(result, error)` here.
+template <class Work, class Done>
+void Store::aside(Work work, Done done) {
+    std::thread([=, later = later_, h = hwnd_] {
+        decltype(work()) result{};
+        std::string error;
+        try {
+            result = work();
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        const std::lock_guard lock(later->mutex);
+        later->jobs.push_back([=] { done(result, error); });
+        PostMessageW(h, WM_STORE_READY, 0, 0);
+    }).detach();
+}
+/// Only when the user looks at this window; the plugins themselves run without the internet.
+void Store::lookOnline(bool now) {
+    if (onlineState_ == kLoading || (!now && onlineTime_ && GetTickCount64() - onlineTime_ < 600000)) return;
+    onlineState_ = kLoading;
+    onlineTime_ = GetTickCount64();
+    aside([] { return fp::parseIndex(readFromStore("index.json", 1 << 20)); },
+          [this](const fp::OnlineIndex& index, const std::string& error) {
+              onlineState_ = error.empty() ? kLoaded : kFailed;
+              onlineError_ = error;
+              if (!error.empty()) return;
+              online_ = index;
+              ready_.clear();
+              if (!manifest(id_)) id_.clear();
+              prepare(id_);
+          });
+}
+/// Downloads a plugin of somebody else, so that its description and code can be read before installing.
+void Store::prepare(const std::string& id) {
+    const auto it = online_.plugins.find(id);
+    if (it == online_.plugins.end() || !fromOthers(id) || ready_.count(id) || !waiting_.empty()) return;
+    if (mgr_.installed(id) && !newer(id)) return;
+    waiting_ = id;
+    aside(
+        [p = it->second, folder = data_ / "online"] {
+            fp::downloadPlugin(
+                p, [](const std::string& path, size_t limit) { return readFromStore(path, limit); }, folder);
+            return true;
+        },
+        [this, id](bool, const std::string& error) {
+            waiting_.clear();
+            if (error.empty())
+                ready_.insert(id);
+            else if (id == id_)
+                message_ = fp::wide(fp::tr("It did not work") + ": " + fp::tr(error));
+            if (id_ != id) prepare(id_);  // the user has clicked something else in the meantime
+        });
+}
+void Store::takeTheme(const std::string& id) {
+    aside(
+        [t = online_.themes.at(id)] {
+            return fp::downloadTheme(t,
+                                     [](const std::string& path, size_t limit) { return readFromStore(path, limit); });
+        },
+        [this, id](const std::string& json, const std::string& error) {
+            act([&] {
+                if (!error.empty()) throw std::runtime_error(fp::tr(error));
+                const auto file = themes_.folder() / fp::wide(id + ".json");
+                if (!fp::fs::exists(file)) {
+                    fp::fs::create_directories(file.parent_path());
+                    std::ofstream(file, std::ios::binary) << json;
+                }
+                themes_.scan();
+                themes_.choose(id);
+                applyTheme();
+            });
+        });
+}
+const fp::Manifest* Store::newer(const std::string& id) const {
+    if (!mgr_.installed(id) || !mgr_.plugins.count(id)) return nullptr;
+    const fp::Manifest* m = nullptr;
+    if (auto it = mgr_.catalog.find(id); it != mgr_.catalog.end())
+        m = &it->second;
+    else if (auto o = online_.plugins.find(id); o != online_.plugins.end())
+        m = &o->second.manifest;
+    return m && fp::newerVersion(mgr_.plugins.at(id).version, m->version) ? m : nullptr;
 }
 
 void Store::list() {
     const int foot = height_ - s(56);  // the item below the list stays in place
     g_->SetClip(Gdiplus::Rect(0, 0, side_, foot));
     int y = s(6) - listScroll_, last = -1;
+    const auto heading = [&](int group) {
+        if (last == group) return;
+        if (last >= 0) y += s(14);
+        text(fp::trw(group == 0   ? "Installed"
+                     : group == 1 ? "Available"
+                                  : "From other people"),
+             {s(20), y, side_, y + s(24)}, font(12, 600), col("muted"), DT_SINGLELINE | DT_VCENTER);
+        y += s(28);
+        last = group;
+    };
     for (auto& id : order()) {
-        bool installed = mgr_.installed(id);
-        if (last != installed) {
-            if (last >= 0) y += s(14);
-            text(installed ? fp::trw("Installed") : fp::trw("Available"), {s(20), y, side_, y + s(24)}, font(12, 600), col("muted"),
-                 DT_SINGLELINE | DT_VCENTER);
-            y += s(28);
-            last = installed;
-        }
+        const bool installed = mgr_.installed(id);
+        heading(installed ? 0 : fromOthers(id) ? 2 : 1);
         RECT r{s(10), y, side_ - s(10), y + s(42)};
         const bool picked = id == id_ && !look_;
         if (picked || hover(r)) box(r, picked ? col("selected") : col("hover"), 9);
         auto w = widgets_.find(id);
         bool broken = w != widgets_.end() && !w->second->error().empty();
-        const std::wstring state = !installed ? L"" : broken ? fp::trw("error") : mgr_.states[id].enabled ? L"" : fp::trw("off");
-        const auto& m = mgr_.plugins[id];
+        const std::wstring state = !installed                ? (id == waiting_ ? L"..." : L"")
+                                   : broken                  ? fp::trw("error")
+                                   : newer(id)               ? fp::trw("update")
+                                   : mgr_.states[id].enabled ? L""
+                                                             : fp::trw("off");
+        const auto& m = *manifest(id);
         icon(m, r.left + s(8), y + s(8), s(26));
         int sw = width(state, font(12));
         text(state, {r.right - s(10) - sw, y, r.right - s(10), r.bottom}, font(12),
-             broken ? col("error") : col("muted"), DT_SINGLELINE | DT_VCENTER);
+             broken      ? col("error")
+             : newer(id) ? col("accent")
+                         : col("muted"),
+             DT_SINGLELINE | DT_VCENTER);
         text(fp::wide(m.name), {r.left + s(44), y, r.right - s(16) - sw, r.bottom}, font(14), col("text"),
              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         if (r.top < foot) hit({r.left, r.top, r.right, std::min<LONG>(r.bottom, foot)}, [this, id] { select(id); });
         y = r.bottom + s(2);
     }
+    heading(2);
+    const auto line = [&](const std::wstring& t, ARGB color, std::function<void()> run) {
+        const RECT r{s(10), y, side_ - s(10), y + s(32)};
+        if (run && hover(r)) box(r, col("hover"), 9);
+        text(t, {r.left + s(10), y, r.right - s(8), r.bottom}, font(13), color,
+             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        if (run && r.bottom < foot) hit(r, std::move(run));
+        y = r.bottom + s(2);
+    };
+    if (onlineState_ == kLoading) line(fp::trw("Loading..."), col("muted"), nullptr);
+    if (onlineState_ == kFailed) {
+        line(fp::trw(onlineError_), col("muted"), nullptr);
+        line(fp::trw("Try again"), col("accent"), [this] { lookOnline(true); });
+    }
+    line(fp::trw("Add your own plugin"), col("accent"),
+         [this] { ShellExecuteA(hwnd_, "open", kStorePage, nullptr, nullptr, SW_SHOWNORMAL); });
     listContent_ = y + listScroll_ + s(66);
     g_->ResetClip();
     box({s(18), foot, side_ - s(18), foot + 1}, col("line"), 0);
@@ -217,7 +366,8 @@ void Store::list() {
     if (look_ || hover(r)) box(r, look_ ? col("selected") : col("hover"), 9);
     text(L"\uE713", {r.left + s(8), r.top, r.left + s(34), r.bottom}, font(17, 400, L"Segoe Fluent Icons"), col("text"),
          DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    text(fp::trw("Settings"), {r.left + s(44), r.top, r.right, r.bottom}, font(14), col("text"), DT_SINGLELINE | DT_VCENTER);
+    text(fp::trw("Settings"), {r.left + s(44), r.top, r.right, r.bottom}, font(14), col("text"),
+         DT_SINGLELINE | DT_VCENTER);
     hit(r, [this] {
         look_ = true;
         scroll_ = 0;
@@ -249,7 +399,8 @@ int Store::look(int x, int y, int w) {
     const int right = x + w;
     text(fp::trw("Settings"), {x, y, right, y + s(32)}, font(23, 600), col("text"), DT_SINGLELINE | DT_VCENTER);
     y += s(46);
-    const auto setting = [&](const std::wstring& name, const std::wstring& note, bool on, std::function<void()> change) {
+    const auto setting = [&](const std::wstring& name, const std::wstring& note, bool on,
+                             std::function<void()> change) {
         text(name, {x + s(14), y + s(10), right - s(70), y + s(30)}, font(14, 600), col("text"),
              DT_SINGLELINE | DT_VCENTER);
         text(note, {x + s(14), y + s(30), right - s(70), y + s(48)}, font(12), col("muted"),
@@ -271,20 +422,28 @@ int Store::look(int x, int y, int w) {
     y += s(26);
     text(fp::trw("Appearance"), {x, y, right, y + s(26)}, font(17, 600), col("text"), DT_SINGLELINE | DT_VCENTER);
     y += s(28);
-    y += text(fp::trw("A theme changes this window and the plugins that use its colors."), {x, y, right, y + s(80)}, font(14),
-              col("muted")) +
+    y += text(fp::trw("A theme changes this window and the plugins that use its colors."), {x, y, right, y + s(80)},
+              font(14), col("muted")) +
          s(16);
+
+    box({x, y, right, y + s(58)}, col("group"), 10);
+    setting(fp::trw("Match the wallpaper"),
+            match_ && !wallpaper_.color() ? fp::trw("There is no picture on the desktop, the theme keeps its colors.")
+                                          : fp::trw("Every theme takes its colors from the picture on the desktop."),
+            match_, [this] { act([&] { matchWallpaper(!match_); }); });
+    y += s(12);
 
     const int rh = s(58);
     box({x, y, right, y + (int)themes_.all.size() * rh}, col("group"), 10);
     bool first = true;
-    for (auto& [id, t] : themes_.all) {
+    for (auto& [id, plain] : themes_.all) {
+        const fp::Theme t = dressed(plain);
         const RECT r{x, y, right, y + rh};
         if (!first) box({x + s(14), y, right - s(14), y + 1}, col("line"), 0);
         first = false;
         if (hover(r)) box(r, col("hover"), 10);
         // a small window drawn with the colours of that theme
-        const ARGB accent = t.systemAccent ? systemAccent(t.dark) : t.color("accent"), back = t.color("background");
+        const ARGB accent = t.color("accent"), back = t.color("background");
         const auto over = [](ARGB low, ARGB top) {
             return fp::mix(low, top | 0xFF000000, (top >> 24) / 255.) | 0xFF000000;
         };
@@ -328,9 +487,30 @@ int Store::look(int x, int y, int w) {
     button(left - s(10), y, fp::trw("Open folder"), false, [this] { openPath(themes_.folder()); });
     y += s(56);
 
+    std::vector<const fp::OnlineTheme*> offered;
+    for (auto& [id, t] : online_.themes)
+        if (!themes_.all.count(id)) offered.push_back(&t);
+    if (!offered.empty()) {
+        text(fp::trw("Themes from other people"), {x, y, right, y + s(26)}, font(17, 600), col("text"),
+             DT_SINGLELINE | DT_VCENTER);
+        y += s(36);
+        const int line = s(44);
+        box({x, y, right, y + (int)offered.size() * line}, col("group"), 10);
+        for (auto* t : offered) {
+            text(fp::wide(t->name), {x + s(14), y, x + w / 2, y + line}, font(14, 600), col("text"),
+                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            const int left =
+                button(right - s(8), y + s(6), fp::trw("Use"), false, [this, id = t->id] { takeTheme(id); });
+            text(fp::wide(t->author), {x + w / 2, y, left - s(12), y + line}, font(13), col("muted"),
+                 DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+            y += line;
+        }
+        y += s(26);
+    }
     y += text(fp::trw("Colors for plugins"), {x, y, right, y + s(40)}, font(17, 600), col("text")) + s(4);
-    y = rich(fp::tr("In Lua, write the name instead of the color, for example `color = \"accent\"`, or `\"accent/40\"` for a more transparent one."), x,
-             y, w, 14, 400, col("muted")) +
+    y = rich(fp::tr("In Lua, write the name instead of the color, for example `color = \"accent\"`, or `\"accent/40\"` "
+                    "for a more transparent one."),
+             x, y, w, 14, 400, col("muted")) +
         s(12);
     const int across = std::max(1, w / s(150)), cw = w / across;
     int n = 0;
@@ -366,10 +546,22 @@ void colorMenus(bool dark) {
     }
     FreeLibrary(ux);  // it stays loaded, the program uses it anyway
 }
-void Store::applyTheme() {
-    const fp::Theme* chosen = themes_.chosen();
-    fp::Theme t = chosen ? *chosen : fp::currentTheme();
+fp::Theme Store::dressed(fp::Theme t) const {
+    if (match_ && wallpaper_.color()) return fp::tinted(std::move(t), *wallpaper_.color());
     if (t.systemAccent) t.colors["accent"] = systemAccent(t.dark);
+    return t;
+}
+void Store::matchWallpaper(bool on) {
+    std::ofstream f(data_ / "wallpaper.txt");
+    f << on;
+    if (!f.flush()) throw std::runtime_error("the setting cannot be saved");
+    match_ = on;
+    applyTheme();
+}
+void Store::applyTheme() {
+    if (match_) wallpaper_.refresh();
+    const fp::Theme* chosen = themes_.chosen();
+    fp::Theme t = chosen ? dressed(*chosen) : fp::currentTheme();
     fonts_.clear();
     const BOOL dark = t.dark;
     DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
@@ -388,26 +580,46 @@ void Store::applyTheme() {
 std::wstring permissionText(const fp::Manifest& m) {
     std::wstring t;
     if (m.permissions.count("apps")) t = fp::trw("sees open windows, starts programs");
+    if (m.permissions.count("files"))
+        t += (t.empty() ? L"" : L", ") + fp::trw("sees your files and works with them when you ask for it");
+    if (m.permissions.count("status"))
+        t += (t.empty() ? L"" : L", ") + fp::trw("reads your notifications, controls sound, music and wireless");
+    if (m.permissions.count("settings"))
+        t += (t.empty() ? L"" : L", ") + fp::trw("changes Windows settings and uninstalls programs");
     if (m.permissions.count("taskbar")) t += (t.empty() ? L"" : L", ") + (fp::trw("replaces the taskbar"));
     if (m.permissions.count("power")) t += (t.empty() ? L"" : L", ") + (fp::trw("turns off the computer"));
     if (m.permissions.count("system")) t += (t.empty() ? L"" : L", ") + (fp::trw("reads the computer load"));
     return t.empty() ? fp::trw("none") : t;
 }
 int Store::detail(int x, int y, int w) {
-    auto it = mgr_.plugins.find(id_);
-    if (it == mgr_.plugins.end()) {
+    const fp::Manifest* found = manifest(id_);
+    if (!found) {
         text(fp::trw("The plugins folder is empty."), {x, y, x + w, y + s(24)}, font(14), col("muted"), DT_SINGLELINE);
         return y + s(30);
     }
-    const auto& m = it->second;
+    const auto& m = *found;
+    const bool others = fromOthers(id_), known = mgr_.plugins.count(id_) != 0;
     const int right = x + w;
     bool installed = mgr_.installed(id_), on = installed && mgr_.states[id_].enabled;
     icon(m, x, y, s(60));
     int bx = right;
-    if (!installed)
-        bx = button(right, y + s(14), fp::trw("Install"), true, [this] {
+    if (!installed && others && !ready_.count(id_)) {
+        if (waiting_ == id_)
+            text(fp::trw("Loading..."), {right - s(120), y + s(14), right, y + s(46)}, font(14), col("muted"),
+                 DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        else
+            button(right, y + s(14), fp::trw("Try again"), false, [this] {
+                message_.clear();
+                prepare(id_);
+            });
+        bx -= s(130);
+    } else if (!installed)
+        bx = button(right, y + s(14), fp::trw("Install"), true, [this, others] {
             act([&] {
-                mgr_.install(id_);
+                if (others)
+                    mgr_.install(id_, onlineDir(id_));
+                else
+                    mgr_.install(id_);
                 start(id_);
             });
         });
@@ -426,19 +638,48 @@ int Store::detail(int x, int y, int w) {
          DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     y += s(78);
     if (auto e = widgets_.find(id_); e != widgets_.end() && !e->second->error().empty())
-        y += text(fp::wide(fp::tr("The plugin has stopped") + ": " + e->second->error()), {x, y, right, y + s(200)}, font(14),
-                  col("error")) +
+        y += text(fp::wide(fp::tr("The plugin has stopped") + ": " + e->second->error()), {x, y, right, y + s(200)},
+                  font(14), col("error")) +
              s(12);
+    if (const fp::Manifest* next = newer(id_); next && (!others || ready_.count(id_))) {
+        std::set<std::string> extra;  // the user has not agreed to these yet
+        std::set_difference(next->permissions.begin(), next->permissions.end(), m.permissions.begin(),
+                            m.permissions.end(), std::inserter(extra, extra.begin()));
+        fp::Manifest wants;
+        wants.permissions = extra;
+        const RECT r{x, y, right, y + s(56)};
+        box(r, col("accent/20"), 10);
+        const int left = button(right - s(12), y + s(12), fp::trw("Update"), true, [this, others] {
+            act([&] {
+                widgets_.erase(id_);
+                mgr_.update(id_, others ? onlineDir(id_) : mgr_.catalogDir(id_));
+                if (mgr_.states[id_].enabled) start(id_);
+            });
+        });
+        text(fp::trw("New version") + L" " + fp::wide(next->version), {x + s(14), y + s(8), left, y + s(30)},
+             font(14, 600), col("text"), DT_SINGLELINE | DT_VCENTER);
+        text(extra.empty() ? fp::trw("The settings stay as they are.")
+                           : fp::trw("New permissions") + L": " + permissionText(wants),
+             {x + s(14), y + s(28), left - s(10), y + s(50)}, font(12), col("muted"),
+             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += s(70);
+    }
 
-    const std::pair<std::wstring, std::wstring> rows[] = {
-        {fp::trw("Author"), fp::wide(m.author)}, {fp::trw("Version"), fp::wide(m.version)}, {fp::trw("Permissions"), permissionText(m)}};
-    const int rh = s(38);
-    box({x, y, right, y + 3 * rh}, col("group"), 10);
-    for (int i = 0; i < 3; i++, y += rh) {
+    const std::pair<std::wstring, std::wstring> rows[] = {{fp::trw("Author"), fp::wide(m.author)},
+                                                          {fp::trw("Version"), fp::wide(m.version)},
+                                                          {fp::trw("Permissions"), permissionText(m)}};
+    const int rh = s(38), room = right - s(14) - (x + s(140));
+    // The permissions are always shown whole: they decide whether the user wants the plugin.
+    const int lines = std::max(1, (int)std::ceil(width(rows[2].second, font(14)) * 1.15 / std::max(1, room)));
+    const int last = lines == 1 ? rh : s(18) + lines * s(20);
+    box({x, y, right, y + 2 * rh + last}, col("group"), 10);
+    for (int i = 0; i < 3; i++) {
+        const bool wrap = i == 2 && lines > 1;
         if (i) box({x + s(14), y, right - s(14), y + 1}, col("line"), 0);
         text(rows[i].first, {x + s(14), y, x + s(140), y + rh}, font(14), col("text"), DT_SINGLELINE | DT_VCENTER);
-        text(rows[i].second, {x + s(140), y, right - s(14), y + rh}, font(14), col("muted"),
-             DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+        text(rows[i].second, {x + s(140), wrap ? y + s(9) : y, right - s(14), y + (i == 2 ? last : rh)}, font(14),
+             col("muted"), wrap ? DT_WORDBREAK | DT_RIGHT : DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+        y += i == 2 ? last : rh;
     }
     y += s(20);
 
@@ -453,11 +694,13 @@ int Store::detail(int x, int y, int w) {
         hit(r, [this, i] { tab_ = i; });
     }
     y += s(52);
-    auto dir = mgr_.dirOf(id_);
+    if (!known && !ready_.count(id_)) return y;  // still downloading
+    const auto dir = known ? mgr_.dirOf(id_) : onlineDir(id_);
     if (tab_ == 0) {
         auto readme = fp::readText(dir / "README.md");
-        const auto title = "# " + m.name + "\n";  // the name is already above
-        return markdown(readme.starts_with(title) ? readme.substr(title.size()) : readme, x, y, w);
+        // The name is already above, maybe translated.
+        const size_t line = readme.starts_with("# ") ? std::min(readme.find('\n'), readme.size()) : 0;
+        return markdown(readme.substr(line), x, y, w);
     }
     if (tab_ == 2) return code(fp::readText(dir / "LICENSE"), false, x, y, w);
     const char* files[] = {"src/main.lua", "manifest.json"};
@@ -606,7 +849,9 @@ void Store::paint(HDC target) {
             if (!message_.empty()) y += text(message_, {x, y, x + w, y + s(200)}, font(14), col("error")) + s(10);
             const auto problems = [&](const std::vector<std::string>& list) {
                 for (auto& p : list)
-                    y += text(fp::wide(fp::tr("Cannot load") + " " + p), {x, y, x + w, y + s(200)}, font(13), col("error")) + s(4);
+                    y += text(fp::wide(fp::tr("Cannot load") + " " + p), {x, y, x + w, y + s(200)}, font(13),
+                              col("error")) +
+                         s(4);
             };
             if (look_) {
                 problems(themes_.problems);  // on top: the author of a theme is waiting for them
@@ -697,6 +942,7 @@ bool Store::create(bool hidden) {
     hwnd_ = CreateWindowExW(0, kClass, L"Frostpane", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, s(920), s(660),
                             nullptr, nullptr, c.hInstance, this);
     if (!hwnd_) return false;
+    if (std::ifstream f(data_ / "wallpaper.txt"); f.get() == '1') match_ = true;
     applyTheme();
     SetTimer(hwnd_, 1, 1000, nullptr);  // watches the user's themes while the window is open
     if (auto ids = order(); !ids.empty()) select(ids[0]);
@@ -735,7 +981,8 @@ LRESULT Store::handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
-            tellDiscord();  // it sends only changes
+            tellDiscord();                                     // it sends only changes
+            if (match_ && wallpaper_.refresh()) applyTheme();  // a slideshow does not tell about the next picture
             if (IsWindowVisible(hwnd_) && themes_.changed()) {
                 themes_.scan();
                 applyTheme();
@@ -809,6 +1056,16 @@ LRESULT Store::handle(UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
+        case WM_STORE_READY: {
+            std::vector<std::function<void()>> jobs;
+            {
+                const std::lock_guard lock(later_->mutex);
+                jobs.swap(later_->jobs);
+            }
+            for (auto& f : jobs) f();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         case WM_WIDGET_OFF: {
             std::unique_ptr<std::string> id((std::string*)lp);
             act([&] { enable(*id, false); });
@@ -820,10 +1077,10 @@ LRESULT Store::handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (widgets_.erase(*id)) act([&] { start(*id); });
             return 0;
         }
-        case WM_START_MENU:
+        case WM_OPEN_PLUGIN:
             for (auto& [id, w] : widgets_)
-                if (w->isStart() && w->error().empty()) {
-                    w->toggle();
+                if (w->opensAs((int)wp) && w->error().empty()) {
+                    w->toggle(lp != 0);
                     return 1;
                 }
             return 0;
@@ -845,7 +1102,8 @@ LRESULT Store::handle(UINT msg, WPARAM wp, LPARAM lp) {
                 AppendMenuW(menu, (*kDiscordId ? 0u : MF_GRAYED) | (discord_ ? MF_CHECKED : 0u), 3,
                             fp::trw(!*kDiscordId ? "Show on Discord (ID missing)"
                                     : refused    ? "Show on Discord (ID refused)"
-                                                 : "Show on Discord").c_str());
+                                                 : "Show on Discord")
+                                .c_str());
                 AppendMenuW(menu, MF_STRING, 2, fp::trw("Quit").c_str());
                 POINT p;
                 GetCursorPos(&p);
@@ -907,8 +1165,8 @@ int FrostpaneRun(bool hidden) {
     Gdiplus::GdiplusStartupInput in;
     ULONG_PTR token = 0;
     Gdiplus::GdiplusStartup(&token, &in, nullptr);
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // for the icons of programs
-    restoreTaskbar();  // left hidden if Frostpane and its guard were both killed
+    const HRESULT com = OleInitialize(nullptr);  // for the icons of programs and for dragging files
+    restoreTaskbar();                            // left hidden if Frostpane and its guard were both killed
     int rc = 1;
     try {
         wchar_t exe[MAX_PATH];
