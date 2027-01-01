@@ -47,7 +47,8 @@ Manifest loadManifest(const fs::path& dir) {
         if (!a) throw std::runtime_error("permissions must be a list");
         for (auto& p : *a) {
             auto* s = std::get_if<std::string>(&p.v);
-            if (!s || (*s != "system" && *s != "apps" && *s != "taskbar" && *s != "power"))
+            if (!s || (*s != "system" && *s != "apps" && *s != "taskbar" && *s != "power" && *s != "files" &&
+                       *s != "status" && *s != "settings"))
                 throw std::runtime_error("unknown permission");
             m.permissions.insert(*s);
         }
