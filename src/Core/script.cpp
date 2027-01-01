@@ -1,8 +1,13 @@
 #include <Core/apps.hpp>
 #include <Core/core.hpp>
+#include <Core/files.hpp>
+#include <Core/lists.hpp>
 #include <Core/lua55.hpp>
+#include <Core/settings.hpp>
+#include <Core/status.hpp>
 #include <Core/theme.hpp>
 #include <windows.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
@@ -46,7 +51,7 @@ int setMetatable(lua_State* L) {
     lua_setmetatable(L, 1);
     return 1;
 }
-constexpr int kNil = 0, kString = 4, kTable = 5, kFunction = 6;  // LUA_T...
+constexpr int kNil = 0, kBoolean = 1, kString = 4, kTable = 5, kFunction = 6;  // LUA_T...
 MeasureText g_measure = nullptr;
 
 // luaL_error jumps out with longjmp, so no C++ object may be alive at the point where it is called.
@@ -123,8 +128,7 @@ int uiMeasure(lua_State* L) {
 /// ui.window(width, height, {anchor = "bottom", margin = 8, reserve = 80, top = true})
 int uiWindow(lua_State* L) {
     const long long w = std::llround(luaL_checknumber(L, 1)), h = std::llround(luaL_checknumber(L, 2));
-    if (w < 20 || h < 20 || w > 8000 || h > 4000)
-        return luaL_error(L, "ui.window: the size must be 20 to 8000 x 4000");
+    if (w < 20 || h < 20 || w > 8000 || h > 4000) return luaL_error(L, "ui.window: the size must be 20 to 8000 x 4000");
     auto& ui = g_current->ui;
     if (lua_type(L, 3) > kNil) {
         luaL_checktype(L, 3, kTable);
@@ -142,9 +146,18 @@ int uiWindow(lua_State* L) {
         ui.top = lua_toboolean(L, -1);
         if (lua_getfield(L, 3, "popup") != kNil) {
             const char* p = luaL_checklstring(L, -1, nullptr);
-            if (strcmp(p, "start") != 0) return luaL_error(L, "ui.window: popup can only be 'start'");
+            if (strcmp(p, "start") != 0 && strcmp(p, "status") != 0)
+                return luaL_error(L, "ui.window: popup can only be 'start' or 'status'");
             ui.popup = p;
         }
+        if (lua_getfield(L, 3, "app") != kNil) {
+            const char* a = luaL_checklstring(L, -1, nullptr);
+            if (strcmp(a, "files") != 0 && strcmp(a, "settings") != 0)
+                return luaL_error(L, "ui.window: app can only be 'files' or 'settings'");
+            if (!allowed(a)) return luaL_error(L, "missing permission %s", a);
+            ui.app = a;
+        }
+        if (lua_getfield(L, 3, "title") != kNil) ui.title = (int)luaL_checknumber(L, -1);
         lua_getfield(L, 3, "replace_taskbar");
         const bool replace = lua_toboolean(L, -1);
         if (replace && !allowed("taskbar")) return luaL_error(L, "missing permission taskbar");
@@ -169,6 +182,8 @@ int uiWindow(lua_State* L) {
     }
     if (!ui.popup.empty() && (ui.anchor.empty() || ui.reserve))
         return luaL_error(L, "ui.window: popup needs an anchor and cannot have reserve");
+    if (!ui.app.empty() && (!ui.anchor.empty() || ui.top))
+        return luaL_error(L, "ui.window: app cannot have anchor or top");
     ui.dirty |= ui.moved || ui.width != w || ui.height != h;
     ui.width = (int)w;
     ui.height = (int)h;
@@ -180,9 +195,9 @@ template <int Type>
 int uiAdd(lua_State* L) {
     const char* id = luaL_checklstring(L, 1, nullptr);
     luaL_checktype(L, 2, kTable);
-    if (Type == 5 && !allowed("apps")) return luaL_error(L, "missing permission apps");
+    if (Type == 5 && !allowed("apps") && !allowed("files")) return luaL_error(L, "missing permission apps");
     if (g_current->ui.find(id)) return luaL_error(L, "element '%s' already exists", id);
-    if (g_current->ui.elements.size() >= 500) return luaL_error(L, "too many elements");
+    if (g_current->ui.elements.size() >= 2000) return luaL_error(L, "too many elements");
     g_current->ui.elements.push_back({id, kTypes[Type], {}});
     g_current->ui.dirty = true;
     lua_settop(L, 2);
@@ -212,6 +227,10 @@ void pushApp(lua_State* L, const App& a) {
     field(L, "exe", a.exe);
     field(L, "app", a.app);
 }
+int nil(lua_State* L) {
+    lua_pushnil(L);
+    return 1;
+}
 // The lists are static: an error in Lua would skip their destructors.
 int appsPinned(lua_State* L) {
     if (!allowed("apps")) return luaL_error(L, "missing permission apps");
@@ -229,7 +248,7 @@ int appsInfo(lua_State* L) {
     const char* path = luaL_checklstring(L, 1, nullptr);
     if (!allowed("apps")) return luaL_error(L, "missing permission apps");
     error = targetError(path);
-    if (!error.empty()) return 0;  // nil: it does not exist any more
+    if (!error.empty()) return nil(L);  // nil: it does not exist any more
     app = appInfo(path);
     pushApp(L, app);
     return 1;
@@ -267,9 +286,11 @@ int appsAct(lua_State* L) {
                                   {"search", 'S'},
                                   {"quick-settings", 'A'},
                                   {"notifications", 'N'},
-                                  {"desktop", 'D'}})
+                                  {"desktop", 'D'},
+                                  {"files", -1},
+                                  {"frostpane", -1}})
             if (!strcmp(target, name)) {
-                g_current->actions.push_back({Action::Keys, "", key});
+                g_current->actions.push_back({key < 0 ? Action::Open : Action::Keys, key < 0 ? target : "", key});
                 return 0;
             }
         error = targetError(target, g_current->dir.parent_path());
@@ -304,9 +325,382 @@ int appsPower(lua_State* L) {
         }
     return luaL_error(L, "apps.power: unknown '%s'", what);
 }
-int uiClose(lua_State*) {
-    if (g_current->actions.size() < 20) g_current->actions.push_back({Action::Hide, ""});
+template <Action::Kind Kind>
+int uiWindowAct(lua_State*) {
+    if (g_current->actions.size() < 20) g_current->actions.push_back({Kind});
     return 0;
+}
+/// The text from the clipboard comes to input(). Only when the user has just pressed Ctrl+V.
+int uiPaste(lua_State* L) {
+    const auto* key = g_current->args.empty() ? nullptr : std::get_if<std::string>(&g_current->args[0]);
+    if (!g_current->user || strcmp(g_current->function, "key") != 0 || !key || *key != "ctrl+v")
+        return luaL_error(L, "ui.paste works only in key('ctrl+v')");
+    return uiWindowAct<Action::Paste>(L);
+}
+int uiCaption(lua_State* L) {
+    size_t n = 0;
+    const char* text = luaL_checklstring(L, 1, &n);
+    if (n > 1000) return luaL_error(L, "text too long");
+    g_current->ui.caption.assign(text, n);
+    return 0;
+}
+
+void field(lua_State* L, const char* key, int value) {
+    lua_pushinteger(L, value);
+    lua_setfield(L, -2, key);
+}
+/// Everything except the texts of the notifications, or nil in the first moment. What is missing has -1.
+int statusGet(lua_State* L) {
+    static std::shared_ptr<const Status> s;
+    if (!allowed("status")) return luaL_error(L, "missing permission status");
+    s = status();
+    if (!s) return nil(L);
+    lua_createtable(L, 0, 14);
+    field(L, "volume", s->volume);
+    field(L, "muted", s->muted);
+    field(L, "network", s->network);
+    field(L, "network_name", s->networkName);
+    field(L, "wifi", s->wifi);
+    field(L, "bluetooth", s->bluetooth);
+    field(L, "battery", s->battery);
+    field(L, "charging", s->charging);
+    field(L, "title", s->title);
+    field(L, "artist", s->artist);
+    field(L, "player", s->player);
+    field(L, "playing", s->playing);
+    field(L, "allowed", s->noticesAllowed);
+    field(L, "count", (int)s->notices.size());
+    return 1;
+}
+int settingsGet(lua_State* L) {
+    static Settings s;
+    if (!allowed("settings")) return luaL_error(L, "missing permission settings");
+    s = settings();
+    lua_createtable(L, 0, 48);
+    for (auto& [name, value] : s.values) field(L, name.c_str(), value);
+    for (auto& [name, value] : s.texts) field(L, name.c_str(), value);
+    lua_pushnumber(L, s.memory);
+    lua_setfield(L, -2, "memory");
+    lua_pushnumber(L, s.running);
+    lua_setfield(L, -2, "running");
+    return 1;
+}
+int settingsSet(lua_State* L) {
+    static std::string name;
+    if (!allowed("settings")) return luaL_error(L, "missing permission settings");
+    name = luaL_checklstring(L, 1, nullptr);
+    const double value = lua_type(L, 2) == kBoolean ? lua_toboolean(L, 2) : luaL_checknumber(L, 2);
+    if (!g_current->user) return luaL_error(L, "this works only after the user did something (click, menu, key, hold)");
+    lua_pushboolean(L, value >= 0 && value <= 1000 && changeSetting(name, (int)value));
+    return 1;
+}
+/// settings.list("outputs") -> {{id, name, note, on, value, icon}, ...}, error, busy; nil while it is being read
+int settingsList(lua_State* L) {
+    static std::shared_ptr<const SettingList> list;
+    if (!allowed("settings")) return luaL_error(L, "missing permission settings");
+    const char* kind = luaL_checklstring(L, 1, nullptr);
+    if (!knownList(kind)) return luaL_error(L, "settings.list: unknown '%s'", kind);
+    list = settingList(kind);
+    if (!list) return nil(L);
+    lua_createtable(L, (int)list->items.size(), 0);
+    for (size_t i = 0; i < list->items.size(); i++) {
+        const auto& item = list->items[i];
+        lua_createtable(L, 0, 6);
+        field(L, "id", item.id);
+        field(L, "name", item.name);
+        field(L, "note", item.note);
+        field(L, "icon", item.icon);
+        field(L, "on", item.on);
+        lua_pushnumber(L, item.value);
+        lua_setfield(L, -2, "value");
+        lua_seti(L, -2, (long long)i + 1);
+    }
+    lua_pushstring(L, list->error.c_str());
+    lua_pushboolean(L, list->busy);
+    return 3;
+}
+/// settings.change("outputs", id, value, text)
+int settingsChange(lua_State* L) {
+    static std::string kind, id, text;
+    if (!allowed("settings")) return luaL_error(L, "missing permission settings");
+    kind = luaL_checklstring(L, 1, nullptr);
+    id = luaL_checklstring(L, 2, nullptr);
+    const double value = lua_type(L, 3) == kBoolean ? lua_toboolean(L, 3) : luaL_checknumber(L, 3);
+    text = lua_type(L, 4) > kNil ? luaL_checklstring(L, 4, nullptr) : "";
+    if (!knownList(kind)) return luaL_error(L, "settings.change: unknown '%s'", kind.c_str());
+    if (!g_current->user) return luaL_error(L, "this works only after the user did something (click, menu, key, hold)");
+    if (id.size() > 2000 || text.size() > 200 || !std::isfinite(value))
+        return luaL_error(L, "settings.change: wrong value");
+    changeItem(kind, id, value, text);
+    return 0;
+}
+int statusNotifications(lua_State* L) {
+    static std::shared_ptr<const Status> s;
+    static std::string time;
+    if (!allowed("status")) return luaL_error(L, "missing permission status");
+    s = status(true);
+    const size_t n = s ? s->notices.size() : 0;
+    lua_createtable(L, (int)n, 0);
+    for (size_t i = 0; i < n; i++) {
+        const auto& note = s->notices[i];
+        time = noticeTime(note.time);
+        lua_createtable(L, 0, 6);
+        lua_pushinteger(L, note.id);
+        lua_setfield(L, -2, "id");
+        field(L, "name", note.name);
+        field(L, "app", note.app);
+        field(L, "title", note.title);
+        field(L, "text", note.text);
+        field(L, "time", time);
+        lua_seti(L, -2, (long long)i + 1);
+    }
+    return 1;
+}
+template <StatusChange::Kind Kind>
+int statusChange(lua_State* L) {
+    if (!allowed("status")) return luaL_error(L, "missing permission status");
+    double value = 0;
+    if (Kind == StatusChange::Volume || Kind == StatusChange::Dismiss) value = luaL_checknumber(L, 1);
+    if (Kind == StatusChange::Mute || Kind == StatusChange::Wifi || Kind == StatusChange::Bluetooth)
+        value = lua_toboolean(L, 1);
+    if (!g_current->user) return luaL_error(L, "this works only after the user did something (click, menu, key, hold)");
+    if (Kind == StatusChange::Volume && !(value >= 0 && value <= 100))
+        return luaL_error(L, "status.volume: expected 0 to 100");
+    changeStatus({Kind, value});
+    return 0;
+}
+
+int filesPlaces(lua_State* L) {
+    static std::shared_ptr<const std::vector<Place>> list;
+    if (!allowed("files")) return luaL_error(L, "missing permission files");
+    list = places();
+    const size_t n = list ? list->size() : 0;
+    lua_createtable(L, (int)n, 0);
+    for (size_t i = 0; i < n; i++) {
+        const auto& p = (*list)[i];
+        lua_createtable(L, 0, 4);
+        field(L, "name", p.name);
+        field(L, "path", p.path);
+        if (p.total > 0) {
+            lua_pushnumber(L, p.free);
+            lua_setfield(L, -2, "free");
+            lua_pushnumber(L, p.total);
+            lua_setfield(L, -2, "total");
+        }
+        lua_seti(L, -2, (long long)i + 1);
+    }
+    return 1;
+}
+/// files.list(path, {query = "", sort = "name", descending = false, hidden = false}); then comes listed().
+int filesList(lua_State* L) {
+    static ListRequest r;
+    static std::string error;
+    if (!allowed("files")) return luaL_error(L, "missing permission files");
+    r = {};
+    r.path = luaL_checklstring(L, 1, nullptr);
+    error = r.path == kBin ? "" : pathError(r.path);
+    if (!error.empty()) return luaL_error(L, "files.list: %s", error.c_str());
+    if (lua_type(L, 2) > kNil) {
+        luaL_checktype(L, 2, kTable);
+        if (lua_getfield(L, 2, "query") != kNil) r.query = luaL_checklstring(L, -1, nullptr);
+        if (lua_getfield(L, 2, "sort") != kNil) r.sort = luaL_checklstring(L, -1, nullptr);
+        lua_getfield(L, 2, "descending");
+        r.descending = lua_toboolean(L, -1);
+        lua_getfield(L, 2, "hidden");
+        r.hidden = lua_toboolean(L, -1);
+        if (r.sort != "name" && r.sort != "date" && r.sort != "size" && r.sort != "type")
+            return luaL_error(L, "files.list: unknown sort '%s'", r.sort.c_str());
+    }
+    g_current->request = std::make_shared<ListRequest>(r);
+    return 0;
+}
+int filesCount(lua_State* L) {
+    lua_pushinteger(L, g_current->listing ? (long long)g_current->listing->items.size() : 0);
+    lua_pushboolean(L, g_current->listing && g_current->listing->more);
+    return 2;
+}
+int filesItem(lua_State* L) {
+    static std::string type, date;
+    const long long i = luaL_checkinteger(L, 1);
+    const auto* list = g_current->listing.get();
+    if (!list || i < 1 || i > (long long)list->items.size()) return nil(L);
+    const auto& f = list->items[(size_t)i - 1];
+    type = fileType(f);
+    date = fileDate(f.time);
+    lua_createtable(L, 0, 7);
+    field(L, "name", f.name);
+    field(L, "path", f.path);
+    field(L, "folder", f.folder);
+    field(L, "hidden", f.hidden);
+    field(L, "type", type);
+    field(L, "date", date);
+    lua_pushnumber(L, f.size);
+    lua_setfield(L, -2, "size");
+    if (!f.origin.empty()) field(L, "origin", f.origin);
+    return 1;
+}
+/// Paths given as one text, each on its own line.
+bool splitPaths(const char* text, std::vector<std::string>& out) {
+    out.clear();
+    for (const char* p = text; *p && out.size() < 100000;) {
+        const size_t n = strcspn(p, "\n");
+        if (n) out.emplace_back(p, n);
+        p += n + (p[n] != 0);
+    }
+    return std::all_of(out.begin(), out.end(), [](auto& p) { return pathError(p).empty(); });
+}
+/// files.info(paths) -> {created, changed, opened, readonly, hidden, size, files, folders, ready}, or nil
+int filesInfo(lua_State* L) {
+    static std::vector<std::string> paths;
+    static std::shared_ptr<const FileInfo> info;
+    static std::string created, changed, opened;
+    if (!allowed("files")) return luaL_error(L, "missing permission files");
+    if (!splitPaths(luaL_checklstring(L, 1, nullptr), paths) || paths.empty()) return nil(L);
+    info = fileInfo(paths);
+    if (!info) return nil(L);
+    created = fileDate(info->created);
+    changed = fileDate(info->changed);
+    opened = fileDate(info->opened);
+    lua_createtable(L, 0, 9);
+    field(L, "created", created);
+    field(L, "changed", changed);
+    field(L, "opened", opened);
+    field(L, "readonly", info->readOnly);
+    field(L, "hidden", info->hidden);
+    field(L, "ready", info->ready);
+    for (auto& [name, value] : {std::pair{"size", info->size}, {"files", info->files}, {"folders", info->folders}}) {
+        lua_pushnumber(L, value);
+        lua_setfield(L, -2, name);
+    }
+    return 1;
+}
+/// files.set(path, "hidden", true)
+int filesSet(lua_State* L) {
+    if (!allowed("files")) return luaL_error(L, "missing permission files");
+    const char* path = luaL_checklstring(L, 1, nullptr);
+    const char* what = luaL_checklstring(L, 2, nullptr);
+    if (!g_current->user) return luaL_error(L, "this works only after the user did something (click, menu, key)");
+    lua_pushboolean(L, setAttribute(path, what, lua_toboolean(L, 3)));
+    return 1;
+}
+/// files.openers(path) -> {{id, name, icon}, ...}, or nil in the first moment
+int filesOpeners(lua_State* L) {
+    static std::shared_ptr<const std::vector<Opener>> list;
+    if (!allowed("files")) return luaL_error(L, "missing permission files");
+    list = openers(luaL_checklstring(L, 1, nullptr));
+    if (!list) return nil(L);
+    lua_createtable(L, (int)list->size(), 0);
+    for (size_t i = 0; i < list->size(); i++) {
+        lua_createtable(L, 0, 3);
+        field(L, "id", (*list)[i].id);
+        field(L, "name", (*list)[i].name);
+        field(L, "icon", (*list)[i].icon);
+        lua_seti(L, -2, (long long)i + 1);
+    }
+    return 1;
+}
+int filesPath(lua_State* L) {
+    const long long i = luaL_checkinteger(L, 1);
+    const auto* list = g_current->listing.get();
+    if (!list || i < 1 || i > (long long)list->items.size()) return nil(L);
+    lua_pushstring(L, list->items[(size_t)i - 1].path.c_str());
+    return 1;
+}
+/// The number of the item with this path, or nil.
+int filesFind(lua_State* L) {
+    const char* path = luaL_checklstring(L, 1, nullptr);
+    if (g_current->listing)
+        for (size_t i = 0; i < g_current->listing->items.size(); i++)
+            if (g_current->listing->items[i].path == path) {
+                lua_pushinteger(L, (long long)i + 1);
+                return 1;
+            }
+    return nil(L);
+}
+/// The number of the next item after `from` whose name begins like this, or nil. Starts again from the top.
+int filesNext(lua_State* L) {
+    static std::string start;
+    start = foldText(luaL_checklstring(L, 1, nullptr));
+    const long long from = luaL_checkinteger(L, 2);
+    const long long n = g_current->listing ? (long long)g_current->listing->items.size() : 0;
+    for (long long k = 0; k < n && from >= 0; k++) {
+        const long long i = (from + k) % n;
+        if (!foldText(g_current->listing->items[(size_t)i].name).starts_with(start)) continue;
+        lua_pushinteger(L, i + 1);
+        return 1;
+    }
+    return nil(L);
+}
+const char* kFileActs[] = {"open",    "open_with", "explorer",  "properties", "drag",   "trash",   "copy",
+                           "cut",     "paste",     "copy_to",   "move_to",    "rename", "restore", "erase",
+                           "extract", "compress",  "empty_bin", "answer",     "stop"};
+enum FileAct {
+    kOpen,
+    kOpenWith,
+    kExplorer,
+    kProperties,
+    kDrag,
+    kTrash,
+    kCopy,
+    kCut,
+    kPaste,
+    kCopyTo,
+    kMoveTo,
+    kRename,
+    kRestore,
+    kErase,
+    kExtract,
+    kCompress,
+    kEmptyBin,
+    kAnswer,
+    kStop
+};
+/// Files are given as one text with a path on every line. Only an answer to the user, like apps.open().
+template <int What>
+int filesAct(lua_State* L) {
+    static Action act;
+    static std::string error;
+    if (!allowed("files")) return luaL_error(L, "missing permission files");
+    act = {Action::Files, kFileActs[What]};
+    error.clear();
+    const char* first = What == kEmptyBin || What == kStop ? "" : luaL_checklstring(L, 1, nullptr);
+    if (What == kPaste || What == kAnswer) {
+        act.to = first;
+    } else {
+        splitPaths(first, act.paths);
+        if (What == kCopyTo || What == kMoveTo || What == kRename) act.to = luaL_checklstring(L, 2, nullptr);
+        if (What == kOpenWith && lua_type(L, 2) > kNil) act.to = luaL_checklstring(L, 2, nullptr);
+    }
+    if (!g_current->user) return luaL_error(L, "this works only after the user did something (click, menu, key, drop)");
+    if (g_current->actions.size() >= 20) return luaL_error(L, "too many actions at once");
+    for (auto& p : act.paths)
+        if (error.empty()) error = pathError(p);
+    if (error.empty() && (What == kPaste || What == kCopyTo || What == kMoveTo)) error = pathError(act.to);
+    if (!error.empty()) return luaL_error(L, "files.%s: %s", kFileActs[What], error.c_str());
+    if (What == kRename && !validFileName(act.to)) return nil(L);  // nil: the user has to write another one
+    if (What == kOpen && !act.paths.empty() &&
+        targetError(act.paths[0], g_current->dir.parent_path()).ends_with("its own files"))
+        return nil(L);
+    if (act.paths.empty() && What != kPaste && What != kEmptyBin && What != kAnswer && What != kStop) return nil(L);
+    // Nothing can be deleted for good except from the Recycle Bin.
+    if ((What == kErase || What == kRestore) && !std::all_of(act.paths.begin(), act.paths.end(), insideBin))
+        return nil(L);
+    g_current->actions.push_back(act);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+/// Creates the folder or the text file at once and returns its path, or nil.
+template <bool Folder>
+int filesNew(lua_State* L) {
+    static std::string path;
+    if (!allowed("files")) return luaL_error(L, "missing permission files");
+    const char* in = luaL_checklstring(L, 1, nullptr);
+    const char* name = luaL_checklstring(L, 2, nullptr);
+    if (!g_current->user) return luaL_error(L, "this works only after the user did something (click, menu, key)");
+    path = Folder ? createFolder(in, name) : createTextFile(in, name);
+    if (path.empty()) return nil(L);
+    lua_pushstring(L, path.c_str());
+    return 1;
 }
 /// tr("Open") from the plugin's lang/<code>.json; without a translation the text itself.
 int translate(lua_State* L) {
@@ -327,7 +721,7 @@ int textFold(lua_State* L) {
 int storeGet(lua_State* L) {
     const char* key = luaL_checklstring(L, 1, nullptr);
     auto it = g_current->settings.find(key);
-    if (it == g_current->settings.end()) return 0;
+    if (it == g_current->settings.end()) return nil(L);
     lua_pushstring(L, it->second.c_str());
     return 1;
 }
@@ -485,7 +879,11 @@ int setup(lua_State* L) {
            {"animate", uiAnimate},
            {"remove", uiRemove},
            {"clear", uiClear},
-           {"close", uiClose},
+           {"close", uiWindowAct<Action::Hide>},
+           {"minimize", uiWindowAct<Action::Shrink>},
+           {"maximize", uiWindowAct<Action::Grow>},
+           {"caption", uiCaption},
+           {"paste", uiPaste},
            {"measure", uiMeasure}});
     table(L, "text", {{"fold", textFold}});
     lua_pushcclosure(L, translate, 0);
@@ -500,6 +898,52 @@ int setup(lua_State* L) {
            {"focus", appsAct<Action::Focus>},
            {"minimize", appsAct<Action::Minimize>},
            {"close", appsAct<Action::Close>}});
+    table(L, "status",
+          {{"get", statusGet},
+           {"notifications", statusNotifications},
+           {"volume", statusChange<StatusChange::Volume>},
+           {"mute", statusChange<StatusChange::Mute>},
+           {"play", statusChange<StatusChange::Play>},
+           {"next", statusChange<StatusChange::Next>},
+           {"previous", statusChange<StatusChange::Previous>},
+           {"dismiss", statusChange<StatusChange::Dismiss>},
+           {"dismiss_all", statusChange<StatusChange::DismissAll>},
+           {"wifi", statusChange<StatusChange::Wifi>},
+           {"bluetooth", statusChange<StatusChange::Bluetooth>}});
+    table(L, "settings",
+          {{"get", settingsGet}, {"set", settingsSet}, {"list", settingsList}, {"change", settingsChange}});
+    table(L, "files",
+          {{"places", filesPlaces},
+           {"list", filesList},
+           {"count", filesCount},
+           {"item", filesItem},
+           {"path", filesPath},
+           {"find", filesFind},
+           {"next", filesNext},
+           {"new_folder", filesNew<true>},
+           {"new_file", filesNew<false>},
+           {"info", filesInfo},
+           {"set", filesSet},
+           {"openers", filesOpeners},
+           {"restore", filesAct<kRestore>},
+           {"erase", filesAct<kErase>},
+           {"extract", filesAct<kExtract>},
+           {"compress", filesAct<kCompress>},
+           {"empty_bin", filesAct<kEmptyBin>},
+           {"answer", filesAct<kAnswer>},
+           {"stop", filesAct<kStop>},
+           {"open", filesAct<kOpen>},
+           {"open_with", filesAct<kOpenWith>},
+           {"explorer", filesAct<kExplorer>},
+           {"properties", filesAct<kProperties>},
+           {"drag", filesAct<kDrag>},
+           {"trash", filesAct<kTrash>},
+           {"copy", filesAct<kCopy>},
+           {"cut", filesAct<kCut>},
+           {"paste", filesAct<kPaste>},
+           {"copy_to", filesAct<kCopyTo>},
+           {"move_to", filesAct<kMoveTo>},
+           {"rename", filesAct<kRename>}});
     table(L, "store", {{"get", storeGet}, {"set", storeSet}});
     table(L, "screen", {{"width", screenSize<SM_CXSCREEN>}, {"height", screenSize<SM_CYSCREEN>}});
     table(L, "theme",
@@ -554,6 +998,8 @@ bool Script::run(int args) {
     if (rc != 0) {
         const char* e = lua_tolstring(L_, -1, nullptr);
         error = e ? e : "unknown error";
+        actions.clear();
+        request.reset();
     }
     lua_settop(L_, 0);
     if (settingsChanged) saveSettings();
