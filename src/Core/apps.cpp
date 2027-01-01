@@ -1,4 +1,5 @@
 #include <Core/apps.hpp>
+#include <Core/com.hpp>
 #include <windows.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -13,18 +14,6 @@ namespace {
 constexpr PROPERTYKEY kAppId = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
 constexpr std::string_view kStoreApp = "shell:AppsFolder\\";
 
-template <class T>
-struct Com {
-    T* p = nullptr;
-    Com() = default;
-    Com(const Com&) = delete;
-    Com& operator=(const Com&) = delete;
-    ~Com() {
-        if (p) p->Release();
-    }
-    void** out() { return reinterpret_cast<void**>(&p); }
-    T* operator->() const { return p; }
-};
 struct ComScope {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     ~ComScope() {
@@ -63,6 +52,19 @@ bool inAltTab(HWND h) {
     return !cloaked;
 }
 void describe(HWND h, AppWindow& w) {
+    if (GetPropW(h, L"FrostpaneFiles")) {  // a plugin's file window belongs to the icon of File Explorer
+        wchar_t dir[MAX_PATH];
+        GetWindowsDirectoryW(dir, MAX_PATH);
+        w.exe = "explorer.exe";
+        w.app = utf8(dir) + "\\explorer.exe";
+        return;
+    }
+    if (GetPropW(h, L"FrostpaneSettings")) {
+        w.exe = "SystemSettings.exe";
+        w.app = std::string(kStoreApp) +
+                "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+        return;
+    }
     DWORD pid = 0;
     GetWindowThreadProcessId(h, &pid);
     // Store apps are drawn inside a window of ApplicationFrameHost.exe
@@ -244,7 +246,8 @@ std::string targetError(const std::string& t, const fs::path& forbidden) {
     std::error_code ec;
     const bool folder = fs::is_directory(p, ec);
     if (!folder && !fs::is_regular_file(p, ec)) return "the file does not exist";
-    if (auto e = extension(p); !folder && e != ".exe" && e != ".lnk") return "only .exe, .lnk and folders can be opened";
+    if (auto e = extension(p); !folder && e != ".exe" && e != ".lnk")
+        return "only .exe, .lnk and folders can be opened";
     if (!forbidden.empty()) {
         const auto base = lower(fs::weakly_canonical(forbidden, ec).wstring()) + "\\";
         if ((lower(fs::weakly_canonical(p, ec).wstring()) + "\\").starts_with(base))
