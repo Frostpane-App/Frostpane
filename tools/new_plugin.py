@@ -5,8 +5,8 @@
 import argparse
 import json
 import re
-import shutil
 import sys
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +24,30 @@ function update()
   ui.set("time", "text", string.format("%d:%02d", t.hour, t.min))
   ui.set("date", "text", string.format("%d-%02d-%02d", t.year, t.month, t.day))
 end
+"""
+
+# Plugins are under MIT, unlike Frostpane itself.
+MIT = """MIT License
+
+Copyright (c) {year} {author}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 """
 
 
@@ -48,7 +72,8 @@ def main() -> int:
     (folder / "manifest.json").write_text(text, encoding="utf-8", newline="\n")
     (folder / "README.md").write_text(f"# {name}\n\n{a.description}\n", encoding="utf-8", newline="\n")
     (folder / "src" / "main.lua").write_text(MAIN, encoding="utf-8", newline="\n")
-    shutil.copy(ROOT / "LICENSE", folder / "LICENSE")
+    license_text = MIT.format(year=date.today().year, author=a.author)
+    (folder / "LICENSE").write_text(license_text, encoding="utf-8", newline="\n")
     print(f"Done: {folder}\nEdit src/main.lua and build the project; the plugin will be in the store. Guide: docs/plugin.md")
     return 0
 
