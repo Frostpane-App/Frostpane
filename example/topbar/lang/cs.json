@@ -10,5 +10,9 @@
   "Wed": "st",
   "Thu": "čt",
   "Fri": "pá",
-  "Sat": "so"
+  "Sat": "so",
+  "Turn the sound on": "Zapnout zvuk",
+  "Mute the sound": "Ztlumit zvuk",
+  "Previous": "Předchozí",
+  "Next": "Další"
 }
