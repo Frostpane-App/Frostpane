@@ -1,5 +1,7 @@
+#include <App/fileops.hpp>
 #include <App/widget.hpp>
 #include <Core/apps.hpp>
+#include <Core/settings.hpp>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <objbase.h>
@@ -9,6 +11,7 @@
 using namespace Gdiplus;
 
 namespace {
+constexpr int kAppMinWidth = 780, kAppMinHeight = 480;
 enum Timer { kUpdate = 1, kAnimate, kWatch };
 
 float scaleOf(const Matrix& m) {
@@ -52,7 +55,7 @@ void drawElement(Graphics& g, const fp::Element& e, Images& images) {
     if (w <= 0 || h <= 0 || opacity <= 0) return;
     if (e.type == "panel") {
         GraphicsPath p;
-        roundPath(p, x + .5f, y + .5f, w - 1, h - 1, radius());
+        roundPath(p, x, y, w, h, radius());
         const Color end = e.str("color2").empty() ? color : paint("color2", 0);
         if (end.GetValue() == color.GetValue()) {
             SolidBrush b(color);
@@ -61,8 +64,12 @@ void drawElement(Graphics& g, const fp::Element& e, Images& images) {
             LinearGradientBrush b(PointF(x, y), PointF(x + w, y + h), color, end);
             g.FillPath(&b, &p);
         }
-        Pen pen(paint("border", 0));
-        g.DrawPath(&pen, &p);
+        if (const Color border = paint("border", 0); border.GetA()) {
+            GraphicsPath line;  // inside the panel
+            roundPath(line, x + .5f, y + .5f, w - 1, h - 1, radius());
+            Pen pen(border);
+            g.DrawPath(&pen, &line);
+        }
     } else if (e.type == "bar") {
         float v = std::clamp(n("value", 0), 0.f, 100.f), r = radius();
         GraphicsPath a, b;
@@ -93,7 +100,9 @@ void drawElement(Graphics& g, const fp::Element& e, Images& images) {
         const float k = std::max(.01f, scaleOf(m));
         const int size = std::max(1, (int)std::lround(d * k));
         bool missing = false;
-        if (auto* b = images.app(e.str("app"), size, missing)) {  // pixel for pixel
+        const std::string file = e.str("file");
+        if (auto* b = file.empty() ? images.app(e.str("app"), size, missing)
+                                   : images.preview(file, size)) {  // pixel for pixel
             const auto state = g.Save();
             g.ResetTransform();
             g.SetInterpolationMode(InterpolationModeNearestNeighbor);
@@ -171,8 +180,8 @@ void drawUi(Graphics& g, const fp::Script& script, Images& images) {
     SolidBrush back(Color(232, 90, 30, 40)), ink(Color(255, 255, 220, 220));
     g.FillPath(&back, &p);
     Font font(L"Segoe UI", 13, FontStyleRegular, UnitPixel);
-    g.DrawString((fp::trw("The plugin has stopped") + L"\n" + fp::wide(script.error)).c_str(), -1, &font, RectF(14, 12, w - 28, h - 24),
-                 nullptr, &ink);
+    g.DrawString((fp::trw("The plugin has stopped") + L"\n" + fp::wide(script.error)).c_str(), -1, &font,
+                 RectF(14, 12, w - 28, h - 24), nullptr, &ink);
 }
 
 Widget::Widget(HWND owner, const fp::fs::path& dir, const fp::Manifest& m, fp::fs::path settings, fp::State& state,
@@ -182,6 +191,7 @@ Widget::Widget(HWND owner, const fp::fs::path& dir, const fp::Manifest& m, fp::f
     static const ATOM cls = [] {
         (void)kMeasure;
         WNDCLASSW c{};
+        c.style = CS_DBLCLKS;
         c.lpfnWndProc = proc;
         c.hInstance = GetModuleHandleW(nullptr);
         c.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
@@ -194,25 +204,48 @@ Widget::Widget(HWND owner, const fp::fs::path& dir, const fp::Manifest& m, fp::f
     if (script_.ui.anchor.empty() && (!state_.placed || !MonitorFromPoint(middle, MONITOR_DEFAULTTONULL))) {
         RECT area;
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
-        state_.x = area.right - w - int(32 * k);
-        state_.y = area.top + int((32 + index * 170) * k);
+        state_.x = app() ? (area.left + area.right - w) / 2 : area.right - w - int(32 * k);
+        state_.y =
+            app() ? std::max(area.top, (area.top + area.bottom - h) / 2) : area.top + int((32 + index * 170) * k);
         state_.placed = true;
     }
-    hwnd_ =
-        CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, MAKEINTATOM(cls), fp::wide(m.name).c_str(),
-                        WS_POPUP, state_.x, state_.y, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), this);
+    hwnd_ = CreateWindowExW(WS_EX_LAYERED | (app() ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE),
+                            MAKEINTATOM(cls), fp::wide(m.name).c_str(),
+                            app() ? WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU : WS_POPUP,
+                            state_.x, state_.y, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!hwnd_) throw std::runtime_error("the widget window cannot be created");
     images_.notify(hwnd_, WM_WIDGET_ICON);
-    if (m.permissions.count("apps")) DragAcceptFiles(hwnd_, TRUE);
+    images_.files = m.permissions.count("files") || m.permissions.count("settings");
+    if (m.permissions.count("apps") || m.permissions.count("files")) DragAcceptFiles(hwnd_, TRUE);
+    if (app()) {
+        const bool files = script_.ui.app == "files";
+        SetPropW(hwnd_, files ? L"FrostpaneFiles" : L"FrostpaneSettings", (HANDLE)1);  // see openWindows()
+        SetWindowPos(hwnd_, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        wchar_t program[MAX_PATH];
+        GetWindowsDirectoryW(program, MAX_PATH);
+        wcscat_s(program, files ? L"\\explorer.exe" : L"\\ImmersiveControlPanel\\SystemSettings.exe");
+        HICON large = nullptr, small = nullptr;
+        ExtractIconExW(program, 0, &large, &small, 1);
+        SendMessageW(hwnd_, WM_SETICON, ICON_BIG, (LPARAM)large);
+        SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, (LPARAM)small);
+    }
     after(true);
-    SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (script_.ui.popup.empty() ? SWP_SHOWWINDOW : 0u));
+    if (!app())
+        SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (popup() ? 0u : SWP_SHOWWINDOW));
     placeGlass();
     SetTimer(hwnd_, kUpdate, m.interval, nullptr);
     SetTimer(hwnd_, kWatch, 1000, nullptr);
 }
 Widget::~Widget() {
+    if (cancel_) *cancel_ = true;
     if (!hwnd_) return;
+    if (app()) {
+        if (IsWindowVisible(hwnd_)) script_.call("close");
+        for (WPARAM size : {ICON_BIG, ICON_SMALL}) DestroyIcon((HICON)SendMessageW(hwnd_, WM_SETICON, size, 0));
+        RemovePropW(hwnd_, L"FrostpaneFiles");
+        RemovePropW(hwnd_, L"FrostpaneSettings");
+    }
     if (bar_) {
         APPBARDATA d{};
         d.cbSize = sizeof d;
@@ -250,14 +283,40 @@ void Widget::after(bool redraw) {
         placeGlass();
     }
     ui.dirty = false;
+    if (ui.caption != caption_) {
+        caption_ = ui.caption;
+        SetWindowTextW(hwnd_, fp::wide(caption_).c_str());
+    }
+    if (script_.request) list();
     auto actions = std::move(script_.actions);
     script_.actions.clear();
     for (auto& a : actions) act(a);
 }
-void Widget::toggle() {
+void Widget::list() {
+    if (cancel_) *cancel_ = true;
+    cancel_ = std::make_shared<std::atomic<bool>>(false);
+    std::thread([request = std::move(script_.request), cancel = cancel_, inbox = inbox_, h = hwnd_] {
+        auto listing = std::make_shared<const fp::Listing>(fp::listFiles(*request, *cancel));
+        const std::lock_guard lock(inbox->mutex);
+        if (*cancel) return;
+        inbox->listing = std::move(listing);
+        PostMessageW(h, WM_WIDGET_LISTED, 0, 0);
+    }).detach();
+    script_.request.reset();
+}
+void Widget::toggle(bool fromTop) {
+    if (app()) {
+        const bool opening = !IsWindowVisible(hwnd_);
+        if (opening) script_.call("open");
+        after(opening);
+        ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(hwnd_);
+        placeGlass();
+        return;
+    }
     if (IsWindowVisible(hwnd_)) return close();
+    script_.call("open", {fromTop ? "top" : "bottom"});
     place();
-    script_.call("open");
     after(true);
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
@@ -265,12 +324,18 @@ void Widget::toggle() {
     placeGlass();
 }
 void Widget::close() {
-    if (script_.ui.popup.empty() || !IsWindowVisible(hwnd_)) return;
+    if ((!popup() && !app()) || !IsWindowVisible(hwnd_)) return;
     ShowWindow(hwnd_, SW_HIDE);
     placeGlass();
     hover_.clear();
     pressed_.clear();
     send("close", {});
+}
+std::string modifiers() {
+    std::string s;
+    for (auto [vk, name] : {std::pair{VK_CONTROL, "ctrl"}, {VK_MENU, "alt"}, {VK_SHIFT, "shift"}})
+        if (GetKeyState(vk) < 0) s += (s.empty() ? "" : "+") + std::string(name);
+    return s;
 }
 void Widget::key(WPARAM code) {
     static constexpr std::pair<WPARAM, const char*> names[] = {
@@ -279,9 +344,16 @@ void Widget::key(WPARAM code) {
         {VK_END, "end"},       {VK_PRIOR, "pageup"},   {VK_NEXT, "pagedown"}};
     for (auto& [vk, name] : names)
         if (vk == code) {
-            send("key", {name}, true);
+            const std::string with = app() ? modifiers() : "";
+            send("key", {with + (with.empty() ? "" : "+") + name}, true);
             return;
         }
+    if (!app()) return;
+    const std::string with = modifiers();  // ctrl+alt writes characters on some keyboards
+    if (code >= VK_F1 && code <= VK_F12)
+        send("key", {with + (with.empty() ? "f" : "+f") + std::to_string(code - VK_F1 + 1)}, true);
+    else if (code >= 'A' && code <= 'Z' && (with == "ctrl" || with == "ctrl+shift"))
+        send("key", {with + "+" + (char)(code - 'A' + 'a')}, true);
 }
 /// No force: programs with unsaved work can still stop it.
 void power(const std::string& what) {
@@ -313,10 +385,31 @@ void power(const std::string& what) {
 }
 void Widget::act(const fp::Action& a) {
     if (a.kind == fp::Action::Hide) return close();
+    if (a.kind == fp::Action::Paste) {
+        std::wstring text;
+        if (!OpenClipboard(hwnd_)) return;
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT))
+            if (auto* t = (const wchar_t*)GlobalLock(h)) {
+                text.assign(t, std::min(wcscspn(t, L"\r\n"), (size_t)1000));  // one line
+                GlobalUnlock(h);
+            }
+        CloseClipboard();
+        if (!text.empty()) send("input", {fp::utf8(text)});
+        return;
+    }
+    if (a.kind == fp::Action::Files) return runFileAction(hwnd_, WM_WIDGET_CHANGED, a);
+    if (a.kind == fp::Action::Shrink || a.kind == fp::Action::Grow) {
+        if (app())
+            ShowWindow(hwnd_, a.kind == fp::Action::Shrink ? SW_MINIMIZE : IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+        return;
+    }
     if (a.kind == fp::Action::Power) return power(a.target);
     if (a.kind == fp::Action::Keys) {
         // A plugin's own Start menu comes first; from inside it, this is the one of Windows.
-        if (!a.window && script_.ui.popup.empty() && SendMessageW(owner_, WM_START_MENU, 0, 0)) return;
+        if (!a.window && script_.ui.popup.empty() && SendMessageW(owner_, WM_OPEN_PLUGIN, 0, 0)) return;
+        if ((a.window == 'A' || a.window == 'N') && !popup() &&
+            SendMessageW(owner_, WM_OPEN_PLUGIN, 2, script_.ui.anchor.starts_with("top")))
+            return;
         INPUT in[4]{};
         const WORD keys[] = {VK_LWIN, (WORD)a.window, (WORD)a.window, VK_LWIN};
         for (int i = 0; i < 4; i++) {
@@ -334,7 +427,15 @@ void Widget::act(const fp::Action& a) {
     }
     if (a.kind == fp::Action::Open) {
         // On its own thread: starting a program can take seconds.
-        std::thread([target = fp::wide(a.target)] {
+        const bool files = a.target == "files";
+        if (a.target == "frostpane") {
+            PostMessageW(owner_, WM_SHOW_STORE, 0, 0);
+            return;
+        }
+        if (files && script_.ui.app != "files" && SendMessageW(owner_, WM_OPEN_PLUGIN, 1, 0)) return;
+        if (fp::isSettingsApp(a.target) && script_.ui.app != "settings" && SendMessageW(owner_, WM_OPEN_PLUGIN, 3, 0))
+            return;
+        std::thread([target = files ? L"explorer.exe" : fp::wide(a.target)] {
             const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             if (SUCCEEDED(hr)) CoUninitialize();
@@ -361,7 +462,8 @@ void Widget::place() {
     if (ui.replaceTaskbar != (taskbar_ != nullptr))
         taskbar_ = ui.replaceTaskbar ? std::make_unique<HiddenTaskbar>() : nullptr;
     if (ui.anchor.empty()) {
-        SetWindowPos(hwnd_, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE);
+        if (!app() || !IsZoomed(hwnd_))
+            SetWindowPos(hwnd_, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
         return;
     }
     const auto has = [&](const char* side) { return ui.anchor.find(side) != ui.anchor.npos; };
@@ -406,7 +508,8 @@ void Widget::placeGlass() {
     const auto panel = std::find_if(ui.elements.begin(), ui.elements.end(), [](auto& e) {
         return e.type == "panel" && e.str("glass") == "true" && e.str("visible") != "false";
     });
-    if (failed_ || panel == ui.elements.end() || fp::currentTheme().backdrop == "none" || !IsWindowVisible(hwnd_)) {
+    if (failed_ || panel == ui.elements.end() || fp::currentTheme().backdrop == "none" || !IsWindowVisible(hwnd_) ||
+        IsIconic(hwnd_)) {
         glass_.hide();
         return;
     }
@@ -435,6 +538,32 @@ POINT Widget::position() const {
     GetWindowRect(hwnd_, &r);
     return {r.left, r.top};
 }
+void Widget::resized() {
+    RECT r;
+    GetClientRect(hwnd_, &r);
+    if (IsIconic(hwnd_) || r.right < 20 || r.bottom < 20) return;
+    const int w = (int)std::lround((float)r.right / scale()), h = (int)std::lround((float)r.bottom / scale());
+    if (w == placed_.cx && h == placed_.cy) return;
+    script_.ui.width = placed_.cx = w;
+    script_.ui.height = placed_.cy = h;
+    script_.call("resize", {(double)w, (double)h, IsZoomed(hwnd_) ? fp::Arg(1.0) : fp::Arg(nullptr)});
+    after(true);
+}
+/// Which part of an app window is under the mouse: an edge, the title, or the content.
+LRESULT Widget::hit(POINT p) {
+    RECT r;
+    GetWindowRect(hwnd_, &r);
+    const int edge = int(6 * scale());
+    if (!IsZoomed(hwnd_)) {
+        const bool left = p.x < r.left + edge, right = p.x >= r.right - edge, top = p.y < r.top + edge,
+                   bottom = p.y >= r.bottom - edge;
+        if (top) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+        if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+        if (left || right) return left ? HTLEFT : HTRIGHT;
+    }
+    const auto* e = script_.ui.at((p.x - r.left) / scale(), (p.y - r.top) / scale());
+    return !e && p.y < r.top + int((float)script_.ui.title * scale()) ? HTCAPTION : HTCLIENT;
+}
 void Widget::mouse(POINT p, bool inside) {
     if (!inside) {
         tracking_ = false;
@@ -456,7 +585,27 @@ void Widget::mouse(POINT p, bool inside) {
     script_.call("move", {x, y});
     after();
 }
+/// The user keeps the button pressed on a slider or a scroll bar.
+void Widget::hold(POINT p) {
+    const auto at = position();
+    send("hold", {held_, (p.x - at.x) / scale(), (p.y - at.y) / scale()}, true);
+}
 void Widget::drop(HDROP files) {
+    if (app()) {  // all at once, and where they fell
+        POINT p{};
+        DragQueryPoint(files, &p);
+        const auto* e = script_.ui.at(p.x / scale(), p.y / scale());
+        std::string paths;
+        const UINT n = DragQueryFileW(files, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < n; i++) {
+            std::wstring path(DragQueryFileW(files, i, nullptr, 0), 0);
+            DragQueryFileW(files, i, path.data(), (UINT)path.size() + 1);
+            if (const auto s = fp::utf8(path); fp::pathError(s).empty()) paths += (paths.empty() ? "" : "\n") + s;
+        }
+        DragFinish(files);
+        if (!paths.empty()) send("drop", {paths, e ? fp::Arg(e->id) : fp::Arg(nullptr), modifiers()}, true);
+        return;
+    }
     const UINT n = std::min(DragQueryFileW(files, 0xFFFFFFFF, nullptr, 0), 10u);
     for (UINT i = 0; i < n; i++) {
         wchar_t path[1024];
@@ -476,11 +625,19 @@ void Widget::menu(POINT p) {
         if (end > i) texts.push_back(items.substr(i, end - i));
         i = end + 1;
     }
+    if (app() && texts.empty()) return;
     HMENU menu = CreatePopupMenu();
-    for (size_t i = 0; i < texts.size(); i++) AppendMenuW(menu, MF_STRING, 10 + i, fp::wide(texts[i]).c_str());
-    if (!texts.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 1, fp::trw("Open Frostpane").c_str());
-    AppendMenuW(menu, MF_STRING, 2, fp::trw("Turn off widget").c_str());
+    for (size_t i = 0; i < texts.size(); i++) {
+        if (texts[i] == "-")
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        else
+            AppendMenuW(menu, MF_STRING, 10 + i, fp::wide(texts[i]).c_str());
+    }
+    if (!app()) {
+        if (!texts.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 1, fp::trw("Open Frostpane").c_str());
+        AppendMenuW(menu, MF_STRING, 2, fp::trw("Turn off widget").c_str());
+    }
     HWND h = hwnd_, owner = owner_;
     const std::string id = id_;
     SetForegroundWindow(h);
@@ -500,8 +657,16 @@ void Widget::menu(POINT p) {
 }
 
 void Widget::draw() {
-    const float k = GetDpiForWindow(hwnd_) / 96.f;
-    const int w = int(script_.ui.width * k), h = int(script_.ui.height * k);
+    if (app() && IsIconic(hwnd_)) return;
+    const float k = scale();
+    int w = int((float)script_.ui.width * k), h = int((float)script_.ui.height * k);
+    if (app()) {  // exactly as large as the user has made it
+        RECT r;
+        GetClientRect(hwnd_, &r);
+        w = std::max(1l, r.right);
+        h = std::max(1l, r.bottom);
+    }
+    images_.redrawn();
     BITMAPINFO bi{};
     bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
     void* bits = nullptr;
@@ -547,7 +712,7 @@ LRESULT Widget::handle(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_TIMER:
             if (wp == kUpdate) {
-                if (!script_.ui.popup.empty() && !IsWindowVisible(hwnd_)) return 0;
+                if (hidden()) return 0;
                 script_.update();
                 after();
             } else if (wp == kAnimate) {
@@ -556,23 +721,79 @@ LRESULT Widget::handle(UINT msg, WPARAM wp, LPARAM lp) {
                     KillTimer(hwnd_, kAnimate);
                 }
                 after();
-            } else if (wp == kWatch)
+            } else if (wp == kWatch) {
                 hideForFullscreen();
+                if (taskbar_) taskbar_->keep();
+                const auto* folder = script_.listing.get();
+                if (folder && folder->watch && !hidden() &&
+                    WaitForSingleObject(folder->watch.get(), 0) == WAIT_OBJECT_0) {
+                    FindNextChangeNotification(folder->watch.get());
+                    send("changed", {});
+                }
+            }
             return 0;
+        case WM_WIDGET_CHANGED:
+            send("changed", {});
+            return 0;
+        case WM_WIDGET_CALL: {
+            const std::unique_ptr<WidgetCall> c((WidgetCall*)lp);
+            send(c->function.c_str(), c->args);
+            return 0;
+        }
+        case WM_WIDGET_LISTED: {
+            {
+                const std::lock_guard lock(inbox_->mutex);
+                if (!inbox_->listing) return 0;
+                script_.listing = std::move(inbox_->listing);
+            }
+            const auto& l = *script_.listing;
+            send("listed", {l.path, l.error.empty() ? fp::Arg(nullptr) : fp::Arg(l.error)});
+            return 0;
+        }
+        case WM_NCCALCSIZE:  // the whole window belongs to the plugin
+            if (app() && wp) return 0;
+            break;
+        case WM_NCACTIVATE:
+            if (app()) return DefWindowProcW(hwnd_, msg, wp, -1);
+            break;
+        case WM_GETMINMAXINFO:
+            if (app()) {
+                auto* m = (MINMAXINFO*)lp;
+                MONITORINFO mi{};
+                mi.cbSize = sizeof mi;
+                if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
+                    m->ptMaxPosition = {mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top};
+                    m->ptMaxSize = {mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top};
+                }
+                m->ptMinTrackSize = {int(kAppMinWidth * scale()), int(kAppMinHeight * scale())};
+                return 0;
+            }
+            break;
         case WM_NCHITTEST:  // drag it anywhere, except by its buttons
+            if (app()) return hit(p);
             return anchored || !button(p).empty() ? HTCLIENT : HTCAPTION;
         case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT && !hover_.empty()) {
-                SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_HAND));
+            if (const auto* e = script_.ui.find(hover_); e && LOWORD(lp) == HTCLIENT) {
+                const auto shape = e->str("cursor");
+                SetCursor(LoadCursorW(nullptr, (LPCWSTR)(shape == "arrow"  ? IDC_ARROW
+                                                         : shape == "text" ? IDC_IBEAM
+                                                                           : IDC_HAND)));
                 return TRUE;
             }
             break;
         case WM_ACTIVATE:
-            if (LOWORD(wp) == WA_INACTIVE) close();
+            if (LOWORD(wp) == WA_INACTIVE && popup()) close();
             break;
         case WM_KEYDOWN:
             key(wp);
             return 0;
+        case WM_SYSKEYDOWN:
+            if (!app() || (wp != VK_LEFT && wp != VK_RIGHT && wp != VK_UP && wp != VK_RETURN)) break;
+            key(wp);
+            return 0;
+        case WM_XBUTTONUP:  // the buttons on the side of the mouse
+            send("key", {GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? "back" : "forward"}, true);
+            return TRUE;
         case WM_CHAR: {
             const wchar_t ch = (wchar_t)wp;
             if (IS_HIGH_SURROGATE(ch)) {
@@ -588,13 +809,24 @@ LRESULT Widget::handle(UINT msg, WPARAM wp, LPARAM lp) {
             close();
             return 0;
         case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
+            return app() ? MA_ACTIVATE : MA_NOACTIVATE;
         case WM_MOUSEMOVE:
         case WM_NCMOUSEMOVE: {
             if (msg == WM_MOUSEMOVE) ClientToScreen(hwnd_, &p);
             TRACKMOUSEEVENT t{sizeof t, TME_LEAVE | (msg == WM_NCMOUSEMOVE ? TME_NONCLIENT : 0u), hwnd_, 0};
             TrackMouseEvent(&t);
             tracking_ = true;
+            if (!held_.empty()) {
+                hold(p);
+                return 0;
+            }
+            if (const auto* e = script_.ui.find(pressed_); e && e->str("drag") == "true" && wp & MK_LBUTTON &&
+                                                           msg == WM_MOUSEMOVE &&
+                                                           (abs(p.x - down_.x) > GetSystemMetrics(SM_CXDRAG) ||
+                                                            abs(p.y - down_.y) > GetSystemMetrics(SM_CYDRAG))) {
+                send("drag", {std::exchange(pressed_, "")}, true);  // returns after the files have been dropped
+                return 0;
+            }
             mouse(p, true);
             return 0;
         }
@@ -605,41 +837,79 @@ LRESULT Widget::handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (tracking_ && WindowFromPoint(now) != hwnd_) mouse(now, false);
             return 0;
         }
+        case WM_LBUTTONDBLCLK:
+        case WM_MBUTTONDBLCLK: {
+            POINT at = p;
+            ClientToScreen(hwnd_, &at);
+            const std::string id = msg == WM_LBUTTONDBLCLK ? button(at) : "";
+            if (const auto* e = script_.ui.find(id); e && e->str("double") == "true") {
+                pressed_.clear();
+                send("double", {id}, true);
+                return 0;
+            }
+        }
+            [[fallthrough]];
         case WM_LBUTTONDOWN:
         case WM_MBUTTONDOWN:
             ClientToScreen(hwnd_, &p);
             pressed_ = button(p);
+            down_ = p;
+            if (const auto* e = script_.ui.find(pressed_); e && e->str("hold") == "true" && msg != WM_MBUTTONDOWN) {
+                held_ = std::exchange(pressed_, "");
+                SetCapture(hwnd_);
+                hold(p);
+            }
             return 0;
         case WM_LBUTTONUP:
         case WM_MBUTTONUP: {
             ClientToScreen(hwnd_, &p);
+            if (!held_.empty()) {
+                ReleaseCapture();
+                return 0;
+            }
             const std::string id = std::exchange(pressed_, "");
-            if (!id.empty() && id == button(p)) send("click", {id, msg == WM_LBUTTONUP ? "left" : "middle"}, true);
+            if (!id.empty() && id == button(p))
+                send("click", {id, msg == WM_LBUTTONUP ? "left" : "middle", modifiers()}, true);
             return 0;
         }
+        case WM_CAPTURECHANGED:
+            held_.clear();
+            return 0;
         case WM_MOUSEWHEEL:
-            send("wheel", {button(p), (double)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA});
+            send("wheel", {button(p), (double)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA}, true);
             return 0;
         case WM_DROPFILES:
             drop((HDROP)wp);
             return 0;
         case WM_RBUTTONUP:
             ClientToScreen(hwnd_, &p);
+            if (app())  // the script can select what was clicked
+                if (const std::string id = button(p); !id.empty()) send("click", {id, "right", modifiers()}, true);
             [[fallthrough]];
         case WM_NCRBUTTONUP:
+            if (app() && msg == WM_NCRBUTTONUP) break;
             menu(p);
             return 0;
         case WM_NCLBUTTONDBLCLK:
+            if (app()) break;
             return 0;
         case WM_WINDOWPOSCHANGING:
+            if (app()) break;
             ((WINDOWPOS*)lp)->hwndInsertAfter =
                 script_.ui.top || !script_.ui.popup.empty() ? HWND_TOPMOST : HWND_BOTTOM;
             return 0;
         case WM_WINDOWPOSCHANGED:
+            if (app()) resized();
             placeGlass();
             return 0;
-        case WM_WIDGET_ICON:
         case WM_DPICHANGED:
+            if (const auto* r = (const RECT*)lp; app()) {
+                placed_ = {};
+                SetWindowPos(hwnd_, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            [[fallthrough]];
+        case WM_WIDGET_ICON:
             after(true);
             return 0;
         case WM_SETTINGCHANGE:
@@ -652,6 +922,7 @@ LRESULT Widget::handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (anchored) PostMessageW(owner_, WM_WIDGET_RELOAD, 0, (LPARAM) new std::string(id_));
             return 0;
         case WM_EXITSIZEMOVE: {
+            if (IsZoomed(hwnd_)) return 0;
             const auto at = position();
             state_.x = at.x;
             state_.y = at.y;
