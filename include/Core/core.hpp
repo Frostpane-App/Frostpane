@@ -18,7 +18,8 @@ std::wstring wide(std::string_view utf8);
 std::string utf8(std::wstring_view w);
 /// The text as a JSON string, with quotes.
 std::string jsonText(std::string_view);
-std::string readText(const fs::path&, size_t limit = 1 << 20);
+std::string readBytes(const fs::path&, size_t limit);
+std::string readText(const fs::path&, size_t limit = 1 << 20);  // without BOM and \r
 
 /// The texts in the code are English. Their translations are in lang/<code>.json: {"English": "translated"}.
 const std::string& language();  // of Windows, for example "cs"
@@ -68,6 +69,9 @@ struct UiDoc {
     bool top = false;              // above the other windows instead of below them
     bool replaceTaskbar = false;   // hide the Windows taskbar and take its place
     std::string popup;             // "start": hidden until the user opens the Start menu, takes the keyboard
+    std::string app;               // "files" or "settings": an ordinary window, opened instead of the one of Windows
+    std::string caption;           // of that window; for Alt+Tab and docks
+    int title = 0;                 // height of the strip at the top by which it can be moved
     bool moved = false;            // one of the lines above has changed
     bool dirty = true;             // something to redraw
     std::vector<Element> elements;
@@ -90,9 +94,12 @@ std::vector<Block> parseMarkdown(std::string_view);
 using Arg = std::variant<std::nullptr_t, double, std::string>;
 /// What the script wants from the app. Done after the script returns.
 struct Action {
-    enum Kind { Open, Focus, Minimize, Close, Keys, Power, Hide } kind;  // Hide: the popup itself
-    std::string target;    // for Open; for Power: lock, sleep, signout, restart, shutdown
+    enum Kind { Open, Focus, Minimize, Close, Keys, Power, Hide, Shrink, Grow, Paste, Files } kind;
+    // Hide, Shrink (minimize), Grow (maximize or back): the plugin's own window
+    std::string target{};  // for Open; for Power: lock, sleep, signout, restart, shutdown; for Files: what to do
     long long window = 0;  // for Keys: the key pressed together with the Windows key, or 0
+    std::vector<std::string> paths{};  // for Files
+    std::string to{};                  // for Files: the folder or the new name
 };
 /// Small letters without accents, for searching.
 std::string foldText(std::string_view);
@@ -100,6 +107,8 @@ std::string foldText(std::string_view);
 using MeasureText = double (*)(const std::string& text, const std::string& font, double size, int weight);
 void setMeasureText(MeasureText);
 
+struct Listing;
+struct ListRequest;
 /// One running Lua script. It can touch only its own UI and the APIs it has permission for.
 class Script {
 public:
@@ -117,6 +126,8 @@ public:
     std::set<std::string> permissions;
     std::map<std::string, std::string> phrases;  // for tr() in Lua
     std::vector<Action> actions;
+    std::shared_ptr<const Listing> listing;  // the last finished files.list()
+    std::shared_ptr<ListRequest> request;    // a new files.list() for the app to run
     const fs::path dir;
     bool user = false;
     size_t memory = 0;
@@ -146,18 +157,24 @@ class Manager {
 public:
     Manager(fs::path catalog, fs::path data);
     void scan();
-    void install(const std::string& id);
+    void install(const std::string& id) { install(id, catalog_ / wide(id)); }
+    void install(const std::string& id, const fs::path& from);
+    /// Replaces the installed copy; the settings and the position stay.
+    void update(const std::string& id, const fs::path& from);
+    fs::path catalogDir(const std::string& id) const { return catalog_ / wide(id); }
     void uninstall(const std::string& id);
     void save() const;
     fs::path dirOf(const std::string& id) const;  // installed copy first, then the catalog
     fs::path settingsOf(const std::string& id) const;
     bool installed(const std::string& id) const { return states.count(id) != 0; }
     std::map<std::string, Manifest> plugins;
+    std::map<std::string, Manifest> catalog;  // as shipped; the installed copy can be older
     std::map<std::string, State> states;
     std::vector<std::string> problems;
 
 private:
     fs::path installedDir(const std::string& id) const;
+    void copyIn(const std::string& id, const fs::path& from);
     fs::path catalog_, data_;
 };
 }  // namespace fp
