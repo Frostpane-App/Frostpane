@@ -1,11 +1,11 @@
 {
   "id": "dock",
   "name": "Dock",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Frostpane",
   "description": "Replaces the taskbar: programs, Start and a clock.",
   "icon": "E90E",
   "color": "#4C8DFF",
   "interval": 500,
-  "permissions": ["apps", "taskbar"]
+  "permissions": ["apps", "taskbar", "status"]
 }
