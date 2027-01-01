@@ -27,6 +27,7 @@ fs::path Manager::settingsOf(const std::string& id) const {
 }
 void Manager::scan() {
     plugins.clear();
+    catalog.clear();
     problems.clear();
     auto add = [&](const fs::path& dir) {
         try {
@@ -39,11 +40,11 @@ void Manager::scan() {
     std::error_code ec;
     for (auto& d : fs::directory_iterator(catalog_, ec))
         if (d.is_directory()) add(d.path());
+    catalog = plugins;
     for (auto& [id, s] : states) add(installedDir(id));  // the installed version wins
 }
-void Manager::install(const std::string& id) {
-    if (installed(id)) return;
-    auto to = installedDir(id), from = catalog_ / wide(id);
+void Manager::copyIn(const std::string& id, const fs::path& from) {
+    const auto to = installedDir(id);
     loadManifest(from);
     uintmax_t size = 0;
     for (auto& e : fs::recursive_directory_iterator(from)) {
@@ -57,6 +58,15 @@ void Manager::install(const std::string& id) {
     fs::remove_all(to);
     fs::copy(from, tmp, fs::copy_options::recursive);
     fs::rename(tmp, to);
+}
+void Manager::update(const std::string& id, const fs::path& from) {
+    if (!installed(id)) return;
+    copyIn(id, from);
+    scan();
+}
+void Manager::install(const std::string& id, const fs::path& from) {
+    if (installed(id)) return;
+    copyIn(id, from);
     states[id] = {true, false, 0, 0};
     save();
     scan();
