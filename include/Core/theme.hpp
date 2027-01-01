@@ -33,6 +33,11 @@ Theme baseTheme(bool dark);
 /// Throws std::runtime_error with a readable reason.
 Theme loadTheme(const std::filesystem::path& file);
 
+/// The color a picture is remembered by: the most common one among the vivid ones, or a grey when there are none.
+Argb mainColor(const std::vector<Argb>& pixels);
+/// The same theme (light or dark, glass, roundness, fonts) in shades of this color.
+Theme tinted(Theme, Argb color);
+
 /// The theme in use. Scripts and widgets read it, the store window sets it.
 const Theme& currentTheme();
 void setCurrentTheme(Theme);
