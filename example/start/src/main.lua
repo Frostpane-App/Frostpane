@@ -206,7 +206,7 @@ end
 
 -- Look
 ui.window(WIDTH, HEIGHT, { anchor = "bottom", margin = 12, popup = "start" })
-ui.panel("back", { width = WIDTH, height = HEIGHT, radius = "theme", glass = true, color = "widget/85", border = "widgetBorder" })
+ui.panel("back", { width = WIDTH, height = HEIGHT, radius = "theme", glass = true, color = "widget/85" })
 ui.panel("field", { x = PAD, y = 20, width = WIDTH - 2 * PAD, height = 44, radius = 10, color = "control" })
 ui.text("glass", { x = PAD + 14, y = 33, width = 24, size = 16, font = FLUENT, text = utf8.char(0xE721), color = "muted" })
 ui.text("query", { x = PAD + 44, y = 31, width = WIDTH - 2 * PAD - 60, size = 16 })
@@ -334,7 +334,7 @@ function click(id)
     armed = nil
     apps.power(id)
   elseif id == "explorer" then
-    apps.open("C:\\Windows\\explorer.exe")
+    apps.open("files")
   elseif id == "settings" then
     apps.open("ms-settings:")
   else
