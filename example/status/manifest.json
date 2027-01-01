@@ -1,0 +1,11 @@
+{
+  "id": "status",
+  "name": "Status and notifications",
+  "version": "1.0.0",
+  "author": "Frostpane",
+  "description": "Notifications, sound, music, network and a calendar in one panel.",
+  "icon": "EA8F",
+  "color": "#2E9E6B",
+  "interval": 1000,
+  "permissions": ["apps", "status"]
+}
