@@ -48,4 +48,8 @@ Everything is optional. Anything you leave out is filled in from `base`.
 | `widget`, `widget2`, `widgetBorder` | widget background, the other end of the gradient, the border |
 | `track` | the empty part of indicators |
 
+## Colors from the wallpaper
+
+**Match the wallpaper** can be turned on in **Settings**. Frostpane then finds the main color of the picture on the desktop and recolors the active theme with it: `accent`, `track`, the text, and all backgrounds. A light theme stays light and a dark one dark; the glass, rounding, and font do not change either. When the wallpaper changes, the colors follow within a second. When there is no picture on the desktop, the theme keeps its colors.
+
 If there is an error in the file, the Settings page reports it and the last working appearance stays in place.
