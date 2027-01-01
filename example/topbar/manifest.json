@@ -1,11 +1,11 @@
 {
   "id": "topbar",
   "name": "Top bar",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Frostpane",
   "description": "A thin bar at the top like on a Mac.",
   "icon": "E90D",
   "color": "#2FA7A0",
   "interval": 500,
-  "permissions": ["apps"]
+  "permissions": ["apps", "status"]
 }
