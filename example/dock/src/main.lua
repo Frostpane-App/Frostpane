@@ -90,6 +90,8 @@ local function place_buttons(x, to, ms)
   ui.animate("clock", "x", to + QUICK, ms)
   ui.animate("time", "x", to + QUICK, ms)
   ui.animate("date", "x", to + QUICK, ms)
+  ui.animate("news", "x", to + QUICK + CLOCK - 13, ms)
+  ui.animate("count", "x", to + QUICK + CLOCK - 13, ms)
 end
 
 -- Places the icons; mouse = where the mouse is, or nil
@@ -141,7 +143,7 @@ local function build()
   local width = row_width() + 2 * PAD
   ui.panel("bar", {
     x = (window_width() - width) / 2, y = ABOVE, width = width, height = BAR,
-    radius = "theme", glass = true, color = "widget/80", border = "widgetBorder",
+    radius = "theme", glass = true, color = "widget/80",
   })
   if first then ui.panel("line", { x = center(first) - SIZE / 2 - GAP - 1, y = ABOVE + 14, width = 2, height = BAR - 28, color = "track" }) end
   for i, item in ipairs(items) do
@@ -159,6 +161,8 @@ local function build()
     ui.text("sound", { y = ABOVE + BAR / 2 - 8, width = QUICK, size = 16, align = "center", font = "Segoe Fluent Icons", text = utf8.char(0xE767), color = "text" })
     ui.panel("clock", { y = y, width = CLOCK, height = SIZE + 4, radius = 8, color = CLEAR, button = true, menu = options })
     ui.text("time", { y = ABOVE + BAR / 2 - 18, width = CLOCK, size = 15, weight = 600, align = "center", color = "text" })
+    ui.panel("news", { y = ABOVE + PAD - 1, width = 16, height = 16, radius = 8, color = "accent", visible = false })
+    ui.text("count", { y = ABOVE + PAD + 1, width = 16, size = 9, weight = 600, align = "center", color = "background", visible = false })
     ui.text("date", { y = ABOVE + BAR / 2 + 3, width = CLOCK, size = 11, align = "center", color = "muted" })
   end
   ui.panel("label", { y = 0, height = 26, radius = 8, color = "background", border = "widgetBorder", visible = false })
@@ -184,6 +188,13 @@ local function states()
   end
 end
 
+-- The symbol of the sound as it is now
+local function sound_symbol(s)
+  if s.volume < 0 then return 0xE767 end
+  if s.muted or s.volume == 0 then return 0xE74F end
+  return s.volume < 34 and 0xE993 or s.volume < 67 and 0xE994 or 0xE995
+end
+
 function update()
   local t = clock.now()
   local list, line = collect()
@@ -200,6 +211,13 @@ function update()
   if replace then
     ui.set("time", "text", string.format("%d:%02d", t.hour, t.min))
     ui.set("date", "text", string.format("%d. %d.", t.day, t.month))
+    local s = status.get()
+    if s then
+      ui.set("sound", "text", utf8.char(sound_symbol(s)))
+      ui.set("news", "visible", s.count > 0)
+      ui.set("count", "visible", s.count > 0)
+      ui.set("count", "text", s.count > 9 and "9+" or s.count)
+    end
   end
 end
 
@@ -216,12 +234,19 @@ function hover(id)
   label()
 end
 
+function wheel(id, by)  -- over the sound
+  local s = status.get()
+  if id ~= "quick" or not s or s.volume < 0 then return end
+  status.volume(math.max(0, math.min(100, s.volume + by * 2)))
+  update()
+end
+
 function click(id, button)
   if id == "start" then return apps.open("start") end
   if id == "quick" then return apps.open("quick-settings") end
   if id == "clock" then return apps.open("notifications") end
   local item = items[tonumber(id:match("%d+"))]
-  if button == "middle" or #item.windows == 0 then return apps.open(item.app) end
+  if button == "middle" or #item.windows == 0 then return apps.open(item.exe == "explorer.exe" and "files" or item.app) end
   -- More windows: every click shows the next one. One window: show or hide it.
   for i, w in ipairs(item.windows) do
     if w.active then
