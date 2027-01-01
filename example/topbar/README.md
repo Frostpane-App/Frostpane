@@ -3,7 +3,9 @@
 A thin bar across the full width of the screen, like macOS has at the top.
 
 - **on the left** is Start and the name of the program in front of you, next to it the window title
-- **on the right** is search, network with sound, and the date with time; clicking the time opens notifications and the calendar
+- **on the right** is search, network with sound, a bell with the number of notifications, and the date with time; when something is playing, the name of the track too
+
+The scroll wheel over the sound changes the volume, clicking the track pauses it. The sound, the bell, and the time open the Status and notifications panel, or the Windows one when you don't have it.
 
 Clicking the program name hides the window. With the right button you can also close it.
 
